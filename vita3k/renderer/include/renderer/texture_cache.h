@@ -94,6 +94,7 @@ protected:
     AvailableTexture loading_texture;
     // contain the decrypted header when loading dds
     ddspp::Descriptor *dds_descriptor = nullptr;
+    void free_dds_descriptor();
     // file being written to when exporting dds
     std::ofstream output_file;
     // used when exporting dds
@@ -145,6 +146,8 @@ public:
     bool support_depth_linear_filtering = true;
     // powerVR only
     bool support_pvrt = false;
+    // ETC1/ETC2 support
+    bool support_etc = false;
     // other color format
     bool support_x8d24 = false;
     bool support_e5rgb9 = false;
