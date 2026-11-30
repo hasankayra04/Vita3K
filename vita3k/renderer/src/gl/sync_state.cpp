@@ -26,12 +26,15 @@
 #include <gxm/functions.h>
 #include <gxm/types.h>
 #include <util/align.h>
+#include <util/float_to_half.h>
 #include <util/log.h>
 #include <util/vector_utils.h>
 
 #include <shader/spirv_recompiler.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace renderer::gl {
 
@@ -555,6 +558,76 @@ void clear_previous_uniform_storage(GLContext &context) {
     context.fragment_uniform_buffer_storage_ptr.second = 0;
 }
 
+template <typename T>
+static T read_component(const uint8_t *data, uint32_t index) {
+    T value;
+    std::memcpy(&value, data + index * sizeof(T), sizeof(T));
+    return value;
+}
+
+// GL reads a stream with a stride of 0 as tightly packed, GXM repeats its first element instead
+static void set_constant_vertex_attribute(GLuint location, GLenum type, uint32_t component_count, bool integral, bool normalized, const uint8_t *data) {
+    component_count = std::min(component_count, 4u);
+
+    if (type == GL_FLOAT || type == GL_HALF_FLOAT) {
+        GLfloat v[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        for (uint32_t c = 0; c < component_count; c++)
+            v[c] = (type == GL_FLOAT) ? read_component<float>(data, c) : util::decode_flt16(read_component<uint16_t>(data, c));
+        glVertexAttrib4fv(location, v);
+        return;
+    }
+
+    int64_t raw[4] = { 0, 0, 0, 1 };
+    bool is_signed = false;
+    uint32_t bits = 32;
+    for (uint32_t c = 0; c < component_count; c++) {
+        switch (type) {
+        case GL_UNSIGNED_BYTE:
+            raw[c] = read_component<uint8_t>(data, c);
+            bits = 8;
+            break;
+        case GL_BYTE:
+            raw[c] = read_component<int8_t>(data, c);
+            is_signed = true;
+            bits = 8;
+            break;
+        case GL_UNSIGNED_SHORT:
+            raw[c] = read_component<uint16_t>(data, c);
+            bits = 16;
+            break;
+        case GL_SHORT:
+            raw[c] = read_component<int16_t>(data, c);
+            is_signed = true;
+            bits = 16;
+            break;
+        case GL_UNSIGNED_INT:
+            raw[c] = read_component<uint32_t>(data, c);
+            break;
+        default:
+            raw[c] = read_component<int32_t>(data, c);
+            is_signed = true;
+            break;
+        }
+    }
+
+    if (integral) {
+        if (is_signed) {
+            const GLint v[4] = { static_cast<GLint>(raw[0]), static_cast<GLint>(raw[1]), static_cast<GLint>(raw[2]), static_cast<GLint>(raw[3]) };
+            glVertexAttribI4iv(location, v);
+        } else {
+            const GLuint v[4] = { static_cast<GLuint>(raw[0]), static_cast<GLuint>(raw[1]), static_cast<GLuint>(raw[2]), static_cast<GLuint>(raw[3]) };
+            glVertexAttribI4uiv(location, v);
+        }
+        return;
+    }
+
+    const double max_value = static_cast<double>((int64_t(1) << (is_signed ? bits - 1 : bits)) - 1);
+    GLfloat v[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    for (uint32_t c = 0; c < component_count; c++)
+        v[c] = normalized ? static_cast<GLfloat>(std::max(raw[c] / max_value, -1.0)) : static_cast<GLfloat>(raw[c]);
+    glVertexAttrib4fv(location, v);
+}
+
 void sync_vertex_streams_and_attributes(GLContext &context, GxmRecordState &state, const MemState &mem) {
     // Vertex attributes.
     const SceGxmVertexProgram &vertex_program = *state.vertex_program.get(mem);
@@ -562,21 +635,25 @@ void sync_vertex_streams_and_attributes(GLContext &context, GxmRecordState &stat
 
     // Each draw will upload the stream data. Assuming that, we can just bind buffer, upload data
     // The GXM submit side should already submit used buffer, but we just delete all just in case
+    // the ring buffer is mapped write-only, so the constant attributes are read from guest memory
+    std::array<const std::uint8_t *, SCE_GXM_MAX_VERTEX_STREAMS> guest_data;
     std::array<std::size_t, SCE_GXM_MAX_VERTEX_STREAMS> offset_in_buffer;
     for (std::size_t i = 0; i < SCE_GXM_MAX_VERTEX_STREAMS; i++) {
+        guest_data[i] = nullptr;
+        offset_in_buffer[i] = 0;
         if (state.vertex_streams[i].data) {
+            const std::uint8_t *data = state.vertex_streams[i].data.get(mem);
             std::pair<std::uint8_t *, std::size_t> result = context.vertex_stream_ring_buffer.allocate(state.vertex_streams[i].size);
             if (!result.first) {
                 LOG_ERROR("Failed to allocate vertex stream data from GPU!");
             } else {
-                std::memcpy(result.first, state.vertex_streams[i].data.get(mem), state.vertex_streams[i].size);
+                std::memcpy(result.first, data, state.vertex_streams[i].size);
+                guest_data[i] = data;
                 offset_in_buffer[i] = result.second;
             }
 
             state.vertex_streams[i].data = nullptr;
             state.vertex_streams[i].size = 0;
-        } else {
-            offset_in_buffer[i] = 0;
         }
     }
 
@@ -650,13 +727,19 @@ void sync_vertex_streams_and_attributes(GLContext &context, GxmRecordState &stat
         const std::uint16_t stream_index = attribute.streamIndex;
 
         for (uint32_t i = 0; i < array_size; i++) {
-            if (upload_integral || (attribute.format == SCE_GXM_ATTRIBUTE_FORMAT_UNTYPED)) {
-                glVertexAttribIPointer(attrib_location + i, component_count, type, stream.stride, reinterpret_cast<const GLvoid *>(i * array_element_size + attribute.offset + offset_in_buffer[stream_index]));
+            const bool integral = upload_integral || (attribute.format == SCE_GXM_ATTRIBUTE_FORMAT_UNTYPED);
+            if (stream.stride > 0) {
+                if (integral) {
+                    glVertexAttribIPointer(attrib_location + i, component_count, type, stream.stride, reinterpret_cast<const GLvoid *>(i * array_element_size + attribute.offset + offset_in_buffer[stream_index]));
+                } else {
+                    glVertexAttribPointer(attrib_location + i, component_count, type, normalized, stream.stride, reinterpret_cast<const GLvoid *>(i * array_element_size + attribute.offset + offset_in_buffer[stream_index]));
+                }
+                glEnableVertexAttribArray(attrib_location + i);
             } else {
-                glVertexAttribPointer(attrib_location + i, component_count, type, normalized, stream.stride, reinterpret_cast<const GLvoid *>(i * array_element_size + attribute.offset + offset_in_buffer[stream_index]));
+                glDisableVertexAttribArray(attrib_location + i);
+                if (guest_data[stream_index])
+                    set_constant_vertex_attribute(attrib_location + i, type, component_count, integral, normalized, guest_data[stream_index] + i * array_element_size + attribute.offset);
             }
-
-            glEnableVertexAttribArray(attrib_location + i);
 
             if (gxm::is_stream_instancing(static_cast<SceGxmIndexSource>(stream.indexSource))) {
                 glVertexAttribDivisor(attrib_location + i, 1);
