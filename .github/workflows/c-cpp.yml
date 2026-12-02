@@ -13,7 +13,7 @@ env:
   QT_VERSION: '6.11.0'
   SCCACHE_GHA_ENABLED: "true"
   # The VitaAutotests commit to test with. Bump it to pick up new tests.
-  AUTOTESTS_REF: f2456c5b753671e174c11dc04288c89fa9ae10e8
+  AUTOTESTS_REF: 14a3c86f2ebe2643e49243aeb5ea02d6399fd66d
 
 jobs:
   desktop-build:
@@ -335,7 +335,7 @@ jobs:
           bash ./.ci/setup-android.sh
 
       # The default 500M holds a fraction of the two ABIs' objects, so the cache barely hits
-      - uses: hendrikmuhs/ccache-action@v1.2.24
+      - uses: hendrikmuhs/ccache-action@v1.2.26
         with:
           max-size: 5G
 
