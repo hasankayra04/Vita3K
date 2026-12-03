@@ -29,6 +29,7 @@
 #include <mem/util.h>
 #include <rtc/rtc.h>
 #include <util/containers.h>
+#include <util/self_auth_info.h>
 #include <util/types.h>
 
 #include <emuenv/app_launch_request.h>
@@ -40,12 +41,25 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <random>
+#include <span>
 #include <vector>
 
 struct ThreadState;
 struct MemState;
 
 struct CodecEngineBlock;
+
+// The addresses libkernel registers when it starts, in the order of its block
+enum LibkernelAddress : uint32_t {
+    LIBKERNEL_EXIT_THREAD, // Where a thread's entry returns to, it calls sceKernelExitThread
+    LIBKERNEL_EXIT_DELETE_THREAD, // The same with sceKernelExitDeleteThread
+    LIBKERNEL_CALLBACK_RETURN, // Where a callback returns to
+    LIBKERNEL_COREDUMP_HANDLER_RUNNER, // The coredump handler thread's entry, it calls the handler with its argument
+    LIBKERNEL_PROCESS_TIME_BASE, // Where the kernel writes the process start time
+    LIBKERNEL_PMUSERENR, // Where the kernel writes the PMUSERENR value
+    LIBKERNEL_ADDRESS_COUNT,
+};
 
 // Where a module is in its load, start, stop and unload
 enum class ModuleState : uint8_t {
@@ -184,6 +198,7 @@ struct KernelState {
     SceKernelModuleInfoPtrs loaded_modules;
     // The app's program authority ID, the one of its main module
     uint64_t auth_id = 0;
+    std::optional<SceSelfAuthInfo> self_auth_info;
     Sysmodules sysmodules;
 
     // the variables in this block must be accessed by first locking export_nids_mutex
@@ -213,6 +228,8 @@ struct KernelState {
     // Returns the process time at a time of the host clock that timers count with
     uint64_t process_time_at(uint64_t clock_time) const;
     Ptr<SceProcessParam> process_param;
+    // The addresses libkernel registers, each one keeps the first address it gets
+    std::array<Address, LIBKERNEL_ADDRESS_COUNT> libkernel_addresses{};
     Ptr<void> client_vtable = Ptr<void>(0);
     Ptr<Address> shellsvc_client = Ptr<Address>(0);
     Ptr<void> libc_dso_handle_main = Ptr<void>(0);
@@ -232,6 +249,12 @@ struct KernelState {
     SceUID get_next_uid() {
         return static_cast<SceUID>(0x40000000 | next_uid++ << 1 | 1);
     }
+
+    // The random number generator of the random number calls, seeded once, and its lock
+    std::mutex random_mutex;
+    std::mt19937_64 random_generator{ std::random_device{}() };
+    // Fills out with random numbers
+    void random_numbers(std::span<uint64_t> out);
 
     bool init(MemState &mem, const CallImportFunc &call_import, bool cpu_opt);
     void deinit(MemState &mem);
@@ -273,6 +296,8 @@ struct KernelState {
     void invalidate_jit_cache(Address start, size_t length);
     // A copy of the info of the module that holds the address, made under the kernel lock
     std::optional<SceKernelModuleInfo> find_module_by_addr(Address address);
+    // Tells if the size bytes at address overlap a module segment the guest can't write
+    bool is_read_only_module_range(Address address, uint32_t size);
 
 private:
     // Deletes every thread, with mutex not held: a delete of a waiting thread may wait for the lock

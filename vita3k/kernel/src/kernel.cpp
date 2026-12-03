@@ -33,6 +33,7 @@
 #include <SDL3/SDL_mutex.h>
 #include <SDL3/SDL_thread.h>
 
+#include <algorithm>
 #include <limits>
 #include <utility>
 
@@ -97,6 +98,9 @@ KernelState::KernelState()
 }
 
 bool KernelState::init(MemState &mem, const CallImportFunc &call_import, bool cpu_opt) {
+    self_auth_info.reset();
+    // A new process registers its own libkernel addresses
+    libkernel_addresses = {};
     timers.start();
     corenum_allocator.set_max_core_count(MAX_CORE_COUNT);
     start_tick = rtc_get_ticks(rtc_base_ticks());
@@ -144,6 +148,12 @@ void KernelState::invalidate_jit_cache(Address start, size_t length) {
     for (const auto &[_, thread] : threads) {
         thread->cpu->invalidate_jit_cache(start, length);
     }
+}
+
+void KernelState::random_numbers(std::span<uint64_t> out) {
+    const std::lock_guard<std::mutex> lock(random_mutex);
+    // By reference, so the shared generator advances
+    std::ranges::generate(out, std::ref(random_generator));
 }
 
 uint64_t KernelState::process_time_at(uint64_t clock_time) const {
@@ -366,4 +376,17 @@ std::optional<SceKernelModuleInfo> KernelState::find_module_by_addr(Address addr
         }
     }
     return std::nullopt;
+}
+
+bool KernelState::is_read_only_module_range(Address address, uint32_t size) {
+    const auto lock = std::lock_guard(mutex);
+    const uint64_t end = static_cast<uint64_t>(address) + size;
+    for (const auto &[_, mod] : loaded_modules) {
+        for (const auto &seg : mod->info.segments) {
+            const uint64_t seg_start = seg.vaddr.address();
+            if (address < seg_start + seg.memsz && seg_start < end && !(seg.perms & MODULE_SEGMENT_PERM_W))
+                return true;
+        }
+    }
+    return false;
 }

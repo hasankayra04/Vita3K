@@ -39,16 +39,15 @@ struct _sceIoControlOpt {
     SceSize outlen;
 };
 
-// The devctl and dread behind both the user exports and their syscalls
-// The host pointer of a guest buffer of size bytes, or nullptr when it isn't all mapped
-template <typename T>
-T *mapped_buffer(const MemState &mem, Ptr<T> buf, SceSize size) {
-    return is_valid_addr_len(mem, buf.address(), size) ? buf.get(mem) : nullptr;
-}
-
-// The chstat calls behind both the user exports and their syscalls, which read the stat first
-int chstat(EmuEnvState &emuenv, const char *export_name, const char *path, Ptr<const SceIoStat> stat, int bits);
-int chstat_by_fd(EmuEnvState &emuenv, const char *export_name, SceUID fd, Ptr<const SceIoStat> stat, int bits);
-int devctl(EmuEnvState &emuenv, const char *export_name, const char *dev, SceInt cmd, Ptr<const void> indata, SceSize inlen, Ptr<void> outdata, SceSize outlen);
-int dread(EmuEnvState &emuenv, const char *export_name, SceUID fd, Ptr<SceIoDirent> dir);
-int ioctl(EmuEnvState &emuenv, const char *export_name, SceUID fd, int cmd, Ptr<const void> indata, SceSize inlen, Ptr<void> outdata, SceSize outlen);
+// The syscalls the libkernel user exports call
+DECL_EXPORT(int, _sceIoChstat, Ptr<const char> path, Ptr<const SceIoStat> stat, const int bits, Ptr<const void> opt);
+DECL_EXPORT(int, _sceIoChstatByFd, const SceUID fd, Ptr<const SceIoStat> stat, const int bits);
+DECL_EXPORT(int, _sceIoDopen, Ptr<const char> dir);
+DECL_EXPORT(int, _sceIoDread, const SceUID fd, Ptr<SceIoDirent> dir);
+DECL_EXPORT(int, _sceIoGetstat, Ptr<const char> file, Ptr<SceIoStat> stat);
+DECL_EXPORT(int, _sceIoGetstatByFd, const SceUID fd, Ptr<SceIoStat> stat);
+DECL_EXPORT(int, _sceIoMkdir, Ptr<const char> dir, const SceMode mode);
+DECL_EXPORT(int, _sceIoOpen, Ptr<const char> file, const int flags, const SceMode mode);
+DECL_EXPORT(int, _sceIoRemove, Ptr<const char> path);
+DECL_EXPORT(int, _sceIoRename, Ptr<const char> old_name, Ptr<const char> new_name);
+DECL_EXPORT(int, _sceIoRmdir, Ptr<const char> path);

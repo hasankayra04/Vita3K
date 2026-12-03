@@ -21,6 +21,7 @@
 #include <io/types.h>
 #include <io/util.h>
 
+#include <array>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -130,15 +131,17 @@ struct IOState {
     std::string user_name;
 
     bool redirect_stdio;
-    // The app runs at game level, which can't create or remove entries in a device root or chstat the root
-    // Only this device root rule follows the level, the entry mode checks are the same for every app
+    // Homebrew retains its existing device-root exception independently of the SELF access level.
     bool game_level = true;
+    bool system_io = false;
 
     mutable std::mutex fd_mutex;
     // A descriptor is a UID, so 0 is never one
     SceUID next_fd = 1;
     TtyFiles tty_files;
     StdFiles std_files;
+    // The stdin, stdout and stderr the process opens at its start
+    std::array<SceUID, 3> stdio_fds{};
     DirEntries dir_entries;
 
     std::unordered_map<std::string, std::string> cachemap;

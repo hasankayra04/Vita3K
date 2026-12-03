@@ -755,6 +755,9 @@ struct SceKernelSegmentInfo {
 
 static_assert(sizeof(SceKernelSegmentInfo) == 0x18);
 
+// The perms bit of a segment the guest can write
+#define MODULE_SEGMENT_PERM_W 0x2
+
 struct SceKernelModuleInfo {
     SceSize size; //!< 0x1B8 for Vita 1.x
     SceUID modid;
@@ -931,6 +934,7 @@ struct SceKernelCreateMsgPipeOpt {
     uint32_t reserved[2];
     uint32_t opneLimit;
 };
+static_assert(sizeof(SceKernelCreateMsgPipeOpt) == 0x14, "Incorrect size");
 
 struct SceKernelMsgPipeInfo {
     /** Size of the structure */
