@@ -25,10 +25,10 @@
 #include <memory>
 #include <mutex>
 #include <thread>
-#include <vector>
 
 enum SceDisplayPixelFormat {
-    SCE_DISPLAY_PIXELFORMAT_A8B8G8R8 = 0x00000000U
+    SCE_DISPLAY_PIXELFORMAT_A8B8G8R8 = 0x00000000U,
+    SCE_DISPLAY_PIXELFORMAT_A2B10G10R10 = 0x60800000U
 };
 
 struct DisplayFrameInfo {
@@ -36,11 +36,6 @@ struct DisplayFrameInfo {
     uint32_t pitch = 0;
     uint32_t pixelformat = SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;
     SceIVector2 image_size = { 0, 0 };
-};
-
-struct PredictedDisplayFrame {
-    DisplayFrameInfo frame_info;
-    Address sync_object;
 };
 
 struct KernelState;
@@ -55,17 +50,12 @@ struct DisplayState {
     float viewport_h = 0;
     SceIVector2 viewport_frame_size = { 0, 0 };
 
-    // next frame as seen by SceDisplay
-    DisplayFrameInfo sce_frame;
-
     std::mutex display_info_mutex;
-    // the next frame which will actually be displayed by the renderer
+    // The frame sceDisplaySetFrameBuf set last, the one the renderer shows
     DisplayFrameInfo next_rendered_frame;
 
     std::unique_ptr<std::thread> vblank_thread;
     std::atomic<bool> abort{ false };
-    std::atomic<bool> imgui_render{ true };
-    std::atomic<bool> fullscreen{ false };
     std::atomic<std::uint64_t> vblank_count{ 0 };
     // The UID of the kernel's event pulsed at each vblank, which the display waits wait on and the
     // vblank start callbacks are registered to
@@ -78,18 +68,9 @@ struct DisplayState {
     std::atomic<int> host_refresh_rate{ 60 };
     // the rate the vblank thread is running at right now, in Hz
     std::atomic<int> active_vblank_rate{ 60 };
+    // The vblank the last set framebuffer is shown from, the current one for an immediate set and the
+    // next one for a set for the next frame
     std::atomic<uint64_t> last_setframe_vblank_count = 0;
-
-    // should contain the list of sync objects / swapchain images (in the order they appear in the cycle)
-    std::vector<PredictedDisplayFrame> predicted_frames;
-    // position in the predicted_frame cycle (the -1 is needed)
-    uint32_t predicted_frame_position = -1;
-    // how many times the same predicted_frames cycle has been seen (if it is below some threshold, do not predict the frame)
-    uint32_t predicted_cycles_seen = 0;
-    // should the next call to sceDisplaySetFrameBuf do something
-    std::atomic<bool> predicting = false;
-
-    std::atomic<Address> current_sync_object;
 
     void deinit(KernelState &kernel);
 };

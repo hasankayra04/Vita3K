@@ -22,7 +22,6 @@
 #include <kernel/state.h>
 #include <kernel/sync_primitives.h>
 #include <kernel/types.h>
-#include <modules/sysmem_state.h>
 #include <packages/functions.h>
 
 #include <chrono>
@@ -756,7 +755,7 @@ static int vm_uid_error(EmuEnvState &emuenv, SceUID thread_id, SceUID target_id)
     if (target_id == thread_id)
         return SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID;
     // Any object's UID gets past this, the thread lookup comes after the block checks
-    if (!emuenv.kernel.get_thread(target_id) && !emuenv.kernel.objects.find(target_id))
+    if (!emuenv.kernel.objects.find(target_id))
         return SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID;
     return 0;
 }
@@ -1281,11 +1280,6 @@ EXPORT(int, _sceKernelSignalLwCondAll, Ptr<SceKernelLwCondWork> workarea) {
     return condvar->signal(Condvar::SignalTarget(Condvar::SignalTarget::Type::All));
 }
 
-// Whether uid names a thread or an object of any other class
-static bool is_known_uid(KernelState &kernel, SceUID uid) {
-    return kernel.get_thread(uid) || kernel.objects.find(uid);
-}
-
 EXPORT(SceInt32, _sceKernelSignalLwCondTo, Ptr<SceKernelLwCondWork> workarea, SceUID thread_target) {
     TRACY_FUNC(_sceKernelSignalLwCondTo, workarea, thread_target);
     // The work area is copied in before anything is checked
@@ -1298,9 +1292,9 @@ EXPORT(SceInt32, _sceKernelSignalLwCondTo, Ptr<SceKernelLwCondWork> workarea, Sc
     if (thread_target == 0)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID);
     // Both UIDs are looked up as any object first, and their classes are checked after the caller
-    if (!is_known_uid(emuenv.kernel, condid))
+    if (!emuenv.kernel.objects.find(condid))
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_LW_COND_ID);
-    if (!is_known_uid(emuenv.kernel, thread_target))
+    if (!emuenv.kernel.objects.find(thread_target))
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
     if (thread_target == thread_id)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID);
@@ -2020,16 +2014,13 @@ EXPORT(Ptr<void>, sceKernelGetThreadTLSAddr, SceUID thid, int key) {
 
 EXPORT(SceInt32, sceKernelGetThreadmgrUIDClass, SceUID uid) {
     TRACY_FUNC(sceKernelGetThreadmgrUIDClass, uid);
-    if (emuenv.kernel.get_thread(uid))
-        return std::to_underlying(UidClass::thread);
-    if (const Ref<KernelObject> obj = emuenv.kernel.objects.find(uid))
-        return std::to_underlying(obj->get_uid_class());
-    const auto state = emuenv.kernel.obj_store.get<SysmemState>();
-    const std::lock_guard<std::mutex> lock(state->mutex);
-    // A memory block has no thread manager class
-    if (state->blocks.contains(uid))
+    const Ref<KernelObject> obj = emuenv.kernel.objects.find(uid);
+    if (!obj)
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_UID);
+    // A class the thread manager doesn't report, like a memory block
+    if (obj->get_uid_class() == UidClass::none)
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
-    return RET_ERROR(SCE_KERNEL_ERROR_INVALID_UID);
+    return std::to_underlying(obj->get_uid_class());
 }
 
 EXPORT(uint64_t, sceKernelGetTimerBaseWide, SceUID timer_handle) {
@@ -2186,7 +2177,7 @@ EXPORT(SceInt32, sceKernelPulseEvent, SceUID event_id, SceUInt32 set_pattern, Sc
 
 EXPORT(SceInt32, sceKernelRegisterCallbackToEvent, SceUID event_id, SceUID callback_id) {
     TRACY_FUNC(sceKernelRegisterCallbackToEvent, event_id, callback_id);
-    const EventRef event = emuenv.kernel.objects.find<Event>(event_id);
+    const Ref<RegisterCallback> event = emuenv.kernel.objects.find<RegisterCallback>(event_id);
     if (!event)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVENT_ID);
     CallbackRef callback = emuenv.kernel.objects.find<Callback>(callback_id);
@@ -2360,7 +2351,7 @@ EXPORT(int, sceKernelUnlockWriteRWLock, SceUID lock_id) {
 
 EXPORT(SceInt32, sceKernelUnregisterCallbackFromEvent, SceUID event_id, SceUID callback_id) {
     TRACY_FUNC(sceKernelUnregisterCallbackFromEvent, event_id, callback_id);
-    const EventRef event = emuenv.kernel.objects.find<Event>(event_id);
+    const Ref<RegisterCallback> event = emuenv.kernel.objects.find<RegisterCallback>(event_id);
     if (!event)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVENT_ID);
     return event->unregister_callback(callback_id);
@@ -2368,7 +2359,7 @@ EXPORT(SceInt32, sceKernelUnregisterCallbackFromEvent, SceUID event_id, SceUID c
 
 EXPORT(SceInt32, sceKernelUnregisterCallbackFromEventAll, SceUID event_id) {
     TRACY_FUNC(sceKernelUnregisterCallbackFromEventAll, event_id);
-    const EventRef event = emuenv.kernel.objects.find<Event>(event_id);
+    const Ref<RegisterCallback> event = emuenv.kernel.objects.find<RegisterCallback>(event_id);
     if (!event)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVENT_ID);
     return event->unregister_callbacks();

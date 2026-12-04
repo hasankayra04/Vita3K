@@ -105,6 +105,9 @@ struct State {
     bool fullscreen_hd_res_pixel_perfect;
     bool fullscreen = false;
 
+    // The rectangle a frame of the given aspect fills in a drawable of width by height
+    DisplayRect display_rect(float aspect, uint32_t width, uint32_t height) const;
+
     Context *context;
 
     GXPPtrMap gxp_ptr_map;
@@ -134,7 +137,6 @@ struct State {
 
     std::vector<ShadersHash> precompile_queue;
     bool precompile_requested = false;
-    std::atomic<bool> precompile_complete{ false };
     int precompile_progress = 0;
     int precompile_total = 0;
     std::string precompile_bg_path;

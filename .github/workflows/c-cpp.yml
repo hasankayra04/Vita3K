@@ -13,7 +13,7 @@ env:
   QT_VERSION: '6.11.0'
   SCCACHE_GHA_ENABLED: "true"
   # The VitaAutotests commit to test with. Bump it to pick up new tests.
-  AUTOTESTS_REF: f477f022a4bbb2363553047f0b30746f562728f7
+  AUTOTESTS_REF: deba53aa3abdcc4df5dbf21a3f62708316f94680
 
 jobs:
   desktop-build:
@@ -32,7 +32,8 @@ jobs:
             qt_install_deps: 'true'
 
           - platform: windows-x64
-            runs_on: windows-latest
+            # MSVC 14.52 (VS 2026 image) emits AVX in generic code and breaks CPUs without AVX (#4502); stay on VS 2022
+            runs_on: windows-2022
             arch: x86_64
             cmake_preset: ci-windows-msvc
             vcpkg_root: C:\vcpkg
