@@ -25,6 +25,7 @@
 struct MemState;
 
 #include <array>
+#include <bitset>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -45,11 +46,11 @@ constexpr SceUInt32 SCE_KERNEL_MEMORY_ACCESS_R = 0x04;
 constexpr SceUInt32 SCE_KERNEL_MEMORY_ACCESS_W = 0x02;
 constexpr SceUInt32 SCE_KERNEL_MEMORY_ACCESS_X = 0x01;
 
-// The smallest alignment of a block, of a CDRAM one and of a physically contiguous one. The size of
-// an app's block is a multiple of it too.
-constexpr SceSize MEMBLOCK_MIN_ALIGNMENT = KiB(4);
-constexpr SceSize MEMBLOCK_CDRAM_MIN_ALIGNMENT = KiB(256);
-constexpr SceSize MEMBLOCK_PHYCONT_MIN_ALIGNMENT = MiB(1);
+// The unit of a block, of a CDRAM one and of a physically contiguous one. The size and the base of an
+// app's block are multiples of it.
+constexpr SceSize MEMBLOCK_UNIT = KiB(4);
+constexpr SceSize MEMBLOCK_CDRAM_UNIT = KiB(256);
+constexpr SceSize MEMBLOCK_PHYCONT_UNIT = MiB(1);
 
 // The most alignment a block gets from its size
 constexpr SceSize MEMBLOCK_SIZE_MAX_ALIGNMENT = MiB(1);
@@ -113,6 +114,15 @@ enum class PhyMemPart {
 // The bytes of an app's Game part before its title grows it
 constexpr SceSize GAME_PART_SIZE = MiB(256);
 
+// The PhyCont and GameCDialog parts an app's blocks take from
+constexpr SceSize PHYCONT_PART_SIZE = MiB(26);
+constexpr SceSize GAME_CDIALOG_PART_SIZE = MiB(9);
+
+// The GameCdram part, physical 0x20000000 to 0x27000000, which apps see from 0x61000000
+constexpr SceSize GAME_CDRAM_PART_SIZE = MiB(112);
+constexpr Address GAME_CDRAM_VBASE = 0x61000000;
+constexpr SceSize GAME_CDRAM_UNITS = GAME_CDRAM_PART_SIZE / MEMBLOCK_CDRAM_UNIT;
+
 // The memory types the info calls report
 constexpr SceUInt32 SCE_KERNEL_MEMORY_TYPE_NORMAL_NC = 0x80;
 constexpr SceUInt32 SCE_KERNEL_MEMORY_TYPE_NORMAL = 0xD0;
@@ -148,6 +158,8 @@ struct SysmemState {
     std::array<SceSize, static_cast<size_t>(PhyMemPart::Count)> part_used{};
     // The bytes of the app's Game part
     SceSize game_size = GAME_PART_SIZE;
+    // The GameCdram units the blocks hold
+    std::bitset<GAME_CDRAM_UNITS> game_cdram_units;
 
     // The address space of each block for code, kept until sceKernelFreeMemBlockForVM
     std::map<SceUID, SceSize> vm_blocks;
@@ -175,7 +187,7 @@ struct SysmemState {
 
 // Makes a block of the row's type at fixed_base, or else at the lowest address of its partition that fits
 SceInt32 make_block(KernelState &kernel, MemState &mem, SysmemState &state, const char *name, const MemBlockTypeInfo &info, SceSize size, SceSize alignment, Address fixed_base, MemBlockRef &block);
-// Makes a block like make_block that the Game budget never refuses, for a range the caller commits later
+// Makes a block like make_block that its part never refuses, for a range the caller commits later
 SceInt32 reserve_block(KernelState &kernel, MemState &mem, SysmemState &state, const char *name, const MemBlockTypeInfo &info, SceSize size, Address fixed_base, MemBlockRef &block);
 // Makes a USER_MAIN_R block of the shell in the shared partition, which takes nothing from the app
 MemBlockRef make_shared_block(KernelState &kernel, MemState &mem, SysmemState &state, const char *name, SceSize size);
