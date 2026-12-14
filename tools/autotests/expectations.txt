@@ -190,10 +190,10 @@ core_affinity                   fail     # threads ignore their core affinity an
 core_choice                     fail     # the CPU fields of thread info, threads ignore their core
 cpu_bkpt_arm                    timeout  # a BKPT in guest code parks the thread forever instead of killing the app
 cpu_bkpt_thumb                  timeout  # a BKPT in guest code parks the thread forever instead of killing the app
-cpu_data_abort_load             fail     # a load from an unmapped address only logs, the thread exits with status 7 and the app goes on
-cpu_data_abort_load_freed       fail     # a load from a freed block only logs, the thread exits with status 7 and the app goes on
-cpu_data_abort_store            fail     # a store to an unmapped address only logs, the thread exits with status 7 and the app goes on
-cpu_data_abort_store_freed      fail     # a store to a freed block only logs, the thread exits with status 7 and the app goes on
+cpu_data_abort_load             pass
+cpu_data_abort_load_freed       pass
+cpu_data_abort_store            pass
+cpu_data_abort_store_freed      pass
 cpu_fetch_data_page             fail     # code in a read and write block runs
 cpu_fetch_freed_block           pass
 cpu_fetch_freed_code            pass
@@ -345,9 +345,12 @@ gxm_map_thread_stack_delete     crash    # a deleted thread's mapped stack is fr
 gxm_map_uninitialized           fail     # the map calls don't check that libgxm is initialized
 gxm_map_usse_free               fail     # a USSE mapping doesn't keep its block, so the free of the block goes through
 gxm_map_zombie_range            crash    # a free of a GPU mapped block unmaps its memory at once, so a later read of that range faults the host
+gxm_parameter_buffer_block      pass
 gxm_patcher_pairs               fail     # the patcher create takes any pair of callbacks and region, no invalid value errors
-gxm_render_target_block_access  fail     # a render target's driver memory stays mapped for the app: its info call, find, map and a CPU read of it work
-gxm_render_target_memory        fail     # a render target's driver memory stays mapped for the app: it maps with sceGxmMapMemory, and a second render target in it gives DRIVER
+gxm_render_target_block_access  pass
+gxm_render_target_block_free    pass
+gxm_render_target_memory        pass
+gxm_render_target_size_flags    pass
 gxm_shader_patcher_memory       fail     # patcher create doesn't check its buffer regions or host allocation callbacks
 gxm_surface_memory              fail     # surface data alignment checks
 gxm_sync_objects                fail     # sync objects before sceGxmInitialize and their limit
@@ -666,10 +669,10 @@ opened_outlives_delete          fail     # a delete ends an object that is still
 opened_uid_limit_mixed_kinds    fail     # opened UIDs have no limit
 opened_uid_reports              fail     # opened UIDs aren't UIDs of their own
 opened_waiters                  fail     # a delete ends an object that is still open
-out_past_block_end              fail     # a value that runs past the end of a block is refused before any byte is written
+out_past_block_end              pass
 out_past_block_info_sizes       fail     # a freed spacer isn't found as 0x80022007 and the info calls near the block end give other errors
 out_past_block_pipe_wrap        pass
-out_past_block_values           fail     # outputs written past the end of a block are not partly written, the changed byte counts are 0
+out_past_block_values           pass
 outside_mask_rerun              fail     # threads ignore their core
 owner_end                       pass
 owner_end_more                  pass
@@ -707,6 +710,7 @@ read_after_resize               pass
 read_only_create_write          pass
 read_only_spelling              pass
 read_only_entries               fail     # chstat keeps the creation and access times
+readonly_block_out              pass
 readonly_in                     fail     # setting a timer's time from read only memory isn't refused
 readonly_out_info               fail     # no write check on output parameters
 readonly_out_values             fail     # no write check on output parameters
@@ -724,6 +728,15 @@ remote_lower_to_ready_tie       fail     # threads ignore their core and priorit
 remote_priority_change          fail     # threads ignore their core and priority
 remote_raise_to_running_tie     fail     # threads ignore their core and priority
 remote_same_priority_ready      fail     # threads are never STANDBY and ignore their core and priority, so T and U end before the gate lifts
+render_blend                    pass
+render_clear                    pass
+render_cull                     pass
+render_depth                    pass
+render_rasterization            pass
+render_stencil                  pass
+render_texture_formats          pass
+render_texture_sampling         pass
+render_vertex_color             pass
 requeue_lower_same              pass
 restart_callback_new_run        pass
 restart_handler_sees_init       pass

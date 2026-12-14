@@ -18,6 +18,7 @@
 #include <renderer/vulkan/surface_cache.h>
 
 #include <gxm/functions.h>
+#include <renderer/functions.h>
 #include <renderer/vulkan/gxm_to_vulkan.h>
 #include <renderer/vulkan/state.h>
 #include <renderer/vulkan/types.h>
@@ -128,7 +129,7 @@ static void ensure_surface_sync_buffer(vkutil::Buffer &buffer, vkutil::DestroyQu
     }
 }
 
-static void protect_surface(MemState &mem, ColorSurfaceCacheInfo &info) {
+static void protect_surface(VKState &state, MemState &mem, ColorSurfaceCacheInfo &info) {
     const bool trap_reads = (info.tiling == SurfaceTiling::Linear
         && format_support_surface_sync(info.format));
 
@@ -148,14 +149,26 @@ static void protect_surface(MemState &mem, ColorSurfaceCacheInfo &info) {
     // Don't track dirty for small surfaces to avoid false positives from unrelated writes
     std::shared_ptr<bool> dirty = small_surface ? nullptr : info.dirty;
 
-    add_protect(mem, addr_start, addr_end - addr_start, perm,
-        [dirty, need_sync](Address, bool write) {
+    // A read of a surface that is synced gets what the GPU drew, instead of what was there at the last sync
+    // (usually nothing). The first read starts the syncing, which keeps going after every scene on the
+    // surface, so it is done before the read goes on, when nothing else holds up the threads it waits for.
+    const Address surface_address = info.data.address();
+    ProtectResolveCallback resolve;
+    if (need_sync) {
+        resolve = [&state, need_sync, surface_address](Address, bool write) {
+            if (!write)
+                renderer::sync_surface_for_cpu_read(state, surface_address);
+            *need_sync = true;
+        };
+    }
+
+    add_protect(mem, addr_start, addr_end - addr_start, perm, [dirty, need_sync](Address, bool write) {
             if (write && dirty)
                 *dirty = true;
-            if (need_sync)
+            // A read is left to the resolve callback, which starts the sync that sets this
+            if (need_sync && write)
                 *need_sync = true;
-            return true;
-        });
+            return true; }, resolve);
 }
 
 ColorSurfaceCacheInfo::~ColorSurfaceCacheInfo() {
@@ -564,7 +577,7 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
             color_surface_queue.set_as_mru(&info);
 
             if (info.data && *info.dirty)
-                protect_surface(mem, info);
+                protect_surface(state, mem, info);
             *info.dirty = false;
 
             last_written_surface = &info;
@@ -649,7 +662,7 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
         // it is slow but well... we can't mprotect the buffer
         *info_added.need_surface_sync = color->surfaceType == SCE_GXM_COLOR_SURFACE_LINEAR;
     } else {
-        protect_surface(mem, info_added);
+        protect_surface(state, mem, info_added);
     }
 
     // it's not impossible that this surface will be rendered once and only used after, so do not skip any shader on it
@@ -1558,8 +1571,13 @@ bool VKSurfaceCache::check_for_surface(MemState &mem, Address source_address, Ca
         };
         push_callback(state, std::move(vk_callback));
 
-        if (returned_info)
-            state.request_queue.push(PostSurfaceSyncRequest{ returned_info });
+        if (returned_info) {
+            // like at the end of a scene, the copy went to the GPU side of a double buffer
+            if (state.mapping_method == MappingMethod::DoubleBuffer && returned_info->need_buffer_sync)
+                state.request_queue.push(BufferSyncRequest{ returned_info->data.address(), static_cast<uint32_t>(returned_info->total_bytes) });
+            if (returned_info->need_post_surface_sync)
+                state.request_queue.push(PostSurfaceSyncRequest{ returned_info });
+        }
     }
 
     // now push the callback
@@ -1846,13 +1864,26 @@ std::vector<uint32_t> VKSurfaceCache::dump_frame(Ptr<const void> address, uint32
         return {};
 
     const uint32_t real_height = std::min(height, info.height - line_delta);
+    // the frame can be wider than the surface, only copy what the surface has
+    const uint32_t copy_width = std::min(width, static_cast<uint32_t>(info.width));
 
-    std::vector<uint32_t> frame(width * height, 0);
+    // a stretched frame can be huge once multiplied by the resolution, don't take a screenshot of it
+    constexpr size_t MAX_DUMP_BYTES = 1ull << 30;
+    const size_t pixel_count = static_cast<size_t>(width) * height;
+    const size_t byte_count = pixel_count * 4;
+    if (byte_count > MAX_DUMP_BYTES)
+        return {};
+
+    std::vector<uint32_t> frame(pixel_count, 0);
 
     // we need a temporary buffer and command buffer for this
     // this is a raii buffer, it will be destroyed at the end of this function
-    vkutil::Buffer temp_buff(width * height * 4);
+    vkutil::Buffer temp_buff(byte_count);
     temp_buff.init_buffer(vk::BufferUsageFlagBits::eTransferDst, vkutil::vma_mapped_alloc);
+    if (!temp_buff.mapped_data)
+        return {};
+    // the parts the copy doesn't write must not be left uninitialized
+    memset(temp_buff.mapped_data, 0, byte_count);
     vk::CommandBuffer cmd_buffer = vkutil::create_single_time_command(state.device, state.general_command_pool);
 
     // layout is general, we can directly copy from it
@@ -1862,7 +1893,7 @@ std::vector<uint32_t> VKSurfaceCache::dump_frame(Ptr<const void> address, uint32
         .bufferImageHeight = height,
         .imageSubresource = vkutil::color_subresource_layer,
         .imageOffset = { 0, static_cast<int>(line_delta), 0 },
-        .imageExtent = { width, real_height, 1 }
+        .imageExtent = { copy_width, real_height, 1 }
     };
     cmd_buffer.copyImageToBuffer(info.texture.image, vk::ImageLayout::eGeneral, temp_buff.buffer, image_copy);
 
@@ -1872,7 +1903,7 @@ std::vector<uint32_t> VKSurfaceCache::dump_frame(Ptr<const void> address, uint32
         vkutil::end_single_time_command(state.device, state.general_queue, state.general_command_pool, cmd_buffer);
     }
 
-    memcpy(frame.data(), temp_buff.mapped_data, frame.size() * 4);
+    memcpy(frame.data(), temp_buff.mapped_data, byte_count);
 
     return frame;
 }

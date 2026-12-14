@@ -39,6 +39,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <set>
 #include <string_view>
 #include <unordered_set>
 #include <vector>
@@ -1254,7 +1255,11 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
             screen_renderer.swapchain_image_idx);
     }
 
-    if (frame.base) {
+    // a frame larger than the device can create as an image can't be shown, it is left black
+    const uint32_t max_image_dimension = physical_device_properties.limits.maxImageDimension2D;
+    const bool frame_too_large = frame.base && (static_cast<uint32_t>(frame.image_size.x) > max_image_dimension || static_cast<uint32_t>(frame.image_size.y) > max_image_dimension);
+
+    if (frame.base && !frame_too_large) {
         // Check if the surface exists
         Viewport viewport;
         viewport.width = static_cast<uint32_t>(frame.image_size.x * res_multiplier);
@@ -1264,7 +1269,10 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
         vk::ImageView surface_handle = surface_cache.sourcing_color_surface_for_presentation(
             frame.base, frame.pitch, viewport);
 
-        if (!surface_handle) {
+        // the frame is uploaded through the staging buffer, a frame that doesn't fit in it is left black
+        const bool fits_in_staging = static_cast<uint64_t>(frame.pitch) * static_cast<uint64_t>(frame.image_size.y) * 4 <= ScreenRenderer::STAGING_SIZE;
+
+        if (!surface_handle && fits_in_staging) {
             vkutil::Image &vita_surface = screen_renderer.vita_surface[screen_renderer.swapchain_image_idx];
             if (frame.image_size.x != vita_surface.width || frame.image_size.y != vita_surface.height) {
                 // re-create the image
@@ -1273,12 +1281,9 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
                 vita_surface.init_image(vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst);
             }
 
-            // copy surface to staging buffer, a frame larger than the display takes shows black
+            // copy surface to staging buffer
             const uint32_t texture_data_size = frame.pitch * frame.image_size.y * 4;
-            if (texture_data_size <= ScreenRenderer::STAGING_SIZE)
-                memcpy(screen_renderer.vita_surface_staging_info.pMappedData, frame.base.get(mem), texture_data_size);
-            else
-                std::memset(screen_renderer.vita_surface_staging_info.pMappedData, 0, ScreenRenderer::STAGING_SIZE);
+            memcpy(screen_renderer.vita_surface_staging_info.pMappedData, frame.base.get(mem), texture_data_size);
 
             // copy staging buffer to image
             auto &cmd_buffer = screen_renderer.current_cmd_buffer;
@@ -1307,9 +1312,13 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
             layout = vk::ImageLayout::eShaderReadOnlyOptimal;
         }
 
-        screen_renderer.frame_aspect = display_aspect_ratio(frame.image_size.x, frame.image_size.y);
-        screen_renderer.render(surface_handle, layout, viewport);
-    } else if (has_overlays) {
+        if (surface_handle) {
+            screen_renderer.frame_aspect = display_aspect_ratio(frame.image_size.x, frame.image_size.y);
+            screen_renderer.render(surface_handle, layout, viewport);
+        } else {
+            screen_renderer.begin_default_render_pass();
+        }
+    } else if (has_overlays || frame_too_large) {
         screen_renderer.begin_default_render_pass();
     }
 
@@ -1870,7 +1879,7 @@ renderer::VulkanDeviceInfo renderer::enumerate_vulkan_devices(const std::string 
 
 namespace renderer::vulkan {
 
-void VKState::precompile_shader(const ShadersHash &hash) {
+void VKState::precompile_shader(const ShadersHash &hash, const Config &) {
     Sha256Hash empty_hash{};
     if (hash.vert != empty_hash) {
         pipeline_cache.precompile_shader(hash.vert);
@@ -1881,6 +1890,50 @@ void VKState::precompile_shader(const ShadersHash &hash) {
 
     programs_count_pre_compiled++;
     LOG_INFO("Program Compiled {}/{}", programs_count_pre_compiled, shaders_cache_hashs.size());
+}
+
+void VKState::precompile_shaders(const std::vector<ShadersHash> &hashes, const Config &, const PrecompileProgress &on_progress) {
+    const auto report = [&](PrecompileStage stage, int done, int total) {
+        if (on_progress)
+            on_progress(stage, done, total);
+    };
+
+    // the shaders of these programs, each one once
+    std::vector<Sha256Hash> to_load;
+    {
+        const Sha256Hash empty_hash{};
+        std::set<Sha256Hash> listed;
+        for (const ShadersHash &hash : hashes) {
+            for (const Sha256Hash &shader : { hash.vert, hash.frag }) {
+                if (shader != empty_hash && !pipeline_cache.has_shader(shader) && listed.insert(shader).second)
+                    to_load.push_back(shader);
+            }
+        }
+    }
+
+    // Loading: read the shaders, or translate them again
+    const int total = static_cast<int>(to_load.size());
+    std::vector<std::vector<uint32_t>> sources(to_load.size());
+    report(PrecompileStage::Loading, 0, total);
+    for (int i = 0; i < total; i++) {
+        if (render_abort.load(std::memory_order_relaxed))
+            return;
+        sources[i] = pipeline_cache.load_precompiled_source(to_load[i], true);
+        report(PrecompileStage::Loading, i + 1, total);
+    }
+
+    // Compiling: make the shader modules, the pipelines come from the pipeline cache once used
+    report(PrecompileStage::Compiling, 0, total);
+    for (int i = 0; i < total; i++) {
+        if (render_abort.load(std::memory_order_relaxed))
+            return;
+        pipeline_cache.create_precompiled_module(to_load[i], sources[i]);
+        sources[i] = {};
+        report(PrecompileStage::Compiling, i + 1, total);
+    }
+
+    programs_count_pre_compiled += static_cast<uint32_t>(hashes.size());
+    LOG_INFO("Programs compiled: {}/{}", programs_count_pre_compiled, shaders_cache_hashs.size());
 }
 
 void VKState::preclose_action() {
