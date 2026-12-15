@@ -77,6 +77,10 @@ constexpr SceUInt32 MEMBLOCK_TYPE_ATTR_SECTION = 0x00080000;
 // Its pages are mapped for the app
 constexpr SceUInt32 MEMBLOCK_ATTR_MAPPED = 0x00000040;
 
+// The flags of sceKernelOpenMemBlock: the opened block is read only, or has the access of its original
+constexpr SceUInt32 MEMBLOCK_OPEN_RO = 0x10;
+constexpr SceUInt32 MEMBLOCK_OPEN_RW = 0x30;
+
 // A row of the memory block type table
 struct MemBlockTypeInfo {
     SceKernelMemBlockType type;
@@ -136,7 +140,7 @@ constexpr SceUInt32 SCE_KERNEL_MEMORY_TYPE_NORMAL = 0xD0;
 // A memory block that guest code refers to by UID
 class MemBlock final : public WithClass<MemBlock, DLink> {
 public:
-    MemBlock(const char *name, SceKernelMemBlockType type, PhyMemPart part, Address vbase, SceSize size, SceSize extra_low)
+    MemBlock(std::string_view name, SceKernelMemBlockType type, PhyMemPart part, Address vbase, SceSize size, SceSize extra_low)
         : WithClass(name)
         , type(type)
         , part(part)
@@ -149,6 +153,7 @@ public:
     SceSize mapped_size() const { return size - extra_low; }
     // Returns what the info calls report.
     SceKernelMemBlockInfo info() const;
+    bool is_openable() const override { return openable; }
 
     const SceKernelMemBlockType type;
     // The part its pages are charged to
@@ -162,12 +167,16 @@ public:
     // free or not at all.
     std::mutex mutex;
     SceUInt32 attr = MEMBLOCK_ATTR_MAPPED;
-    // The lock refs kernel code holds on it, like the GPU driver's on a block registered with it.
-    // The app's free of a block with one gives BLOCK_IN_USE.
+    // The lock refs kernel code holds on it, like the one of a block registered or mapped for the GPU.
+    // The app's free of a block with one gives BLOCK_IN_USE, and the block stays.
     SceUInt16 lock_ref = 0;
+    // sceKernelOpenMemBlock finds it by its name. Set before the app gets its UID.
+    bool openable = false;
 };
 
 using MemBlockRef = Ref<MemBlock>;
+
+struct SysmemState;
 
 // A lock ref on a memory block, given back when it goes
 class [[nodiscard]] MemBlockLock {
@@ -184,6 +193,7 @@ public:
 
 private:
     friend std::expected<MemBlockLock, SceInt32> lock_block(KernelState &kernel, SceUID uid);
+    friend std::optional<MemBlockLock> lock_block_at(SysmemState &state, Address addr);
     explicit MemBlockLock(MemBlockRef block)
         : ref(std::move(block)) {}
 
@@ -192,7 +202,8 @@ private:
 
 struct SysmemState {
     std::mutex mutex;
-    // The blocks that own their pages, by base address
+    // The blocks that own their pages, by base address. An opened block isn't here, it has the address
+    // of its original.
     std::map<Address, MemBlockRef> blocks;
 
     // The bytes the blocks take from each physical part
@@ -229,22 +240,33 @@ struct SysmemState {
 // Allocates a block of the row's type of size bytes at fixed_base, or else at the lowest address of
 // its partition that fits, the first extra_low of them with no pages. The app has no UID for it until
 // open_block. Gives the error that stopped it.
-std::expected<MemBlockRef, SceInt32> alloc_block(MemState &mem, SysmemState &state, const char *name, const MemBlockTypeInfo &info, SceSize size, SceSize alignment, Address fixed_base, SceSize extra_low);
+std::expected<MemBlockRef, SceInt32> alloc_block(MemState &mem, SysmemState &state, std::string_view name, const MemBlockTypeInfo &info, SceSize size, SceSize alignment, Address fixed_base, SceSize extra_low);
 // Allocates a block like alloc_block that its part never refuses, for a range the caller commits later
-std::expected<MemBlockRef, SceInt32> reserve_block(MemState &mem, SysmemState &state, const char *name, const MemBlockTypeInfo &info, SceSize size, Address fixed_base);
+std::expected<MemBlockRef, SceInt32> reserve_block(MemState &mem, SysmemState &state, std::string_view name, const MemBlockTypeInfo &info, SceSize size, Address fixed_base);
 // Allocates a USER_MAIN_R block of the shell in the shared partition, which takes nothing from the app
-MemBlockRef alloc_shared_block(MemState &mem, SysmemState &state, const char *name, SceSize size);
+MemBlockRef alloc_shared_block(MemState &mem, SysmemState &state, std::string_view name, SceSize size);
 // Gives the app a UID for a block
 void open_block(KernelState &kernel, SysmemState &state, const MemBlockRef &block);
+// Gives the app a UID for a block that sceKernelOpenMemBlock finds by its name. DUPLICATE_NAME and no
+// UID when an openable object has the name.
+SceInt32 open_named_block(KernelState &kernel, SysmemState &state, const MemBlockRef &block);
+// Opens the openable block with this name, which gives the app the UID of a new block at the address
+// of the original. It has no pages of its own, so it takes no memory and its free leaves the original
+// as it is. Gives the error that stopped it.
+std::expected<SceUID, SceInt32> open_client_block(KernelState &kernel, SysmemState &state, std::string_view name, SceUInt32 flags);
 // Takes a lock ref on the block the app has this UID for, or gives the find's error
 std::expected<MemBlockLock, SceInt32> lock_block(KernelState &kernel, SceUID uid);
+// Takes a lock ref on the block that holds addr, also one the app has no UID for. Nothing for an
+// address in no block.
+std::optional<MemBlockLock> lock_block_at(SysmemState &state, Address addr);
 // Takes the pages of a locked block away from the app. They keep their contents, and the find and the
 // info of an address in them give VA2PA_FAULT. Does nothing for a block that isn't mapped.
 void unmap_block(KernelState &kernel, MemState &mem, SysmemState &state, const MemBlockLock &lock);
 // Gives the app back the pages of a locked block. Does nothing for a block that is mapped, or one
 // the app freed.
 void map_block(MemState &mem, SysmemState &state, const MemBlockLock &lock);
-// Frees a block the app has no UID for and its pages. Does nothing for a block freed already.
+// Frees a block the app has no UID for and its pages. Does nothing for a block freed already, and a
+// lock ref keeps the block.
 void free_block(MemState &mem, SysmemState &state, const MemBlockRef &block);
 // Frees the block the app has this UID for and its pages. The UID goes even when a lock ref keeps
 // the block, which gives BLOCK_IN_USE.
