@@ -250,27 +250,46 @@ static MemPerm guest_perm(SceUInt32 type) {
 
 // Takes the range of a block of the row's type at fixed_base, or else at the lowest address of its
 // partition that is a multiple of alignment and of the biggest power of two in its size, up to 1 MiB,
-// with the state's mutex held
-static std::expected<Address, SceInt32> place_block(SysmemState &state, MemState &mem, std::string_view name, const MemBlockTypeInfo &info, SceSize size, SceSize alignment, Address fixed_base) {
-    if (!size)
-        return std::unexpected(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+// when its part has charge bytes free, with the state's mutex held
+static std::expected<Address, SceInt32> place_block(SysmemState &state, MemState &mem, std::string_view name, const MemBlockTypeInfo &info, SceSize size, SceSize alignment, Address fixed_base, SceSize charge) {
+    const PhyMemPart part = part_of(info);
+    const bool has_pages = part == PhyMemPart::Other || charge <= free_size(state, part);
+    // The CDRAM units are counted before anything else
+    const bool cdram = info.attr & MEMBLOCK_TYPE_ATTR_CDRAM;
+    if (cdram && !has_pages)
+        return std::unexpected(SCE_KERNEL_ERROR_NO_FREE_PHYSICAL_PAGE_CDRAM);
     const SceSize unit = unit_of(info);
-    if (fixed_base % unit || alignment > info.max_alignment)
+    if (!size || fixed_base % unit || alignment > info.max_alignment)
         return std::unexpected(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
-    if (info.attr & MEMBLOCK_TYPE_ATTR_CDRAM)
+    if (cdram)
         return place_cdram_block(state, mem, name, size, std::max(alignment, unit), fixed_base);
-    const MemPartition &partition = partition_of(info);
-    alignment = std::max({ alignment, unit, std::min(std::bit_floor(size), MEMBLOCK_SIZE_MAX_ALIGNMENT) });
-    Address base;
+    MemPartition range = partition_of(info);
     if (fixed_base) {
-        const Address offset = fixed_base - partition.base;
-        const bool in_partition = offset < partition.size && size <= partition.size - offset;
-        base = in_partition ? allocate_at(mem, fixed_base, size, name) : 0;
+        const Address offset = fixed_base - range.base;
+        if (offset >= range.size || size > range.size - offset)
+            return std::unexpected(SCE_KERNEL_ERROR_PARTITION_NO_VIRTUAL_ADDRESS);
+        // The block fits only when all of its own range is free
+        range = { fixed_base, size };
+        alignment = unit;
     } else
-        base = allocate(mem, partition.base, partition.size, size, alignment, name);
-    if (!base)
-        return std::unexpected(SCE_KERNEL_ERROR_PARTITION_NO_VIRTUAL_ADDRESS);
-    return base;
+        alignment = std::max({ alignment, unit, std::min(std::bit_floor(size), MEMBLOCK_SIZE_MAX_ALIGNMENT) });
+    const Address end = range.base + range.size;
+    const std::lock_guard<std::mutex> lock(mem.mutex);
+    for (Address from = range.base; from < end;) {
+        const auto [run, run_size] = free_range_locked(mem, from, end);
+        if (!run_size)
+            break;
+        from = run + run_size;
+        const SceSize pad = align(run, alignment) - run;
+        // The size and the pad add up in 32 bits, so a size near 4 GiB wraps and fits a run too small for it
+        const SceSize needed = size + pad;
+        if (needed > run_size)
+            continue;
+        if (needed < size || !has_pages)
+            return std::unexpected(SCE_KERNEL_ERROR_NO_FREE_PHYSICAL_PAGE);
+        return allocate_at_locked(mem, run + pad, size, name);
+    }
+    return std::unexpected(SCE_KERNEL_ERROR_PARTITION_NO_VIRTUAL_ADDRESS);
 }
 
 std::expected<MemBlockRef, SceInt32> alloc_block(MemState &mem, SysmemState &state, std::string_view name, const MemBlockTypeInfo &info, SceSize size, const SceKernelAllocMemBlockOptKernel &opt) {
@@ -290,9 +309,7 @@ std::expected<MemBlockRef, SceInt32> alloc_block(MemState &mem, SysmemState &sta
     const std::lock_guard<std::mutex> guard(state.mutex);
     // A block takes its size from its part, but for its extra low bytes
     const SceSize charge = phycont ? phycont_run_size(size - extra_low) : size - extra_low;
-    if (part != PhyMemPart::Other && charge > free_size(state, part))
-        return std::unexpected(part == PhyMemPart::GameCdram ? SCE_KERNEL_ERROR_NO_FREE_PHYSICAL_PAGE_CDRAM : SCE_KERNEL_ERROR_NO_FREE_PHYSICAL_PAGE);
-    const auto base = place_block(state, mem, name, info, size, alignment, fixed_base);
+    const auto base = place_block(state, mem, name, info, size, alignment, fixed_base, charge);
     if (!base)
         return std::unexpected(base.error());
     // The extra low bytes stay with no pages for the app
@@ -301,13 +318,20 @@ std::expected<MemBlockRef, SceInt32> alloc_block(MemState &mem, SysmemState &sta
     if (phycont)
         block->attr |= MEMBLOCK_ATTR_PHYCONT;
     block->openable = opt.attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_ENABLE_OPEN;
+    // An openable block without the open restriction words allows both open flags
+    if (opt.attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_0x20) {
+        block->open_flags = opt.openFlags;
+        std::ranges::copy(opt.capabilities, block->capabilities.begin());
+    } else if (block->openable) {
+        block->open_flags = MEMBLOCK_OPEN_RW;
+    }
     list_block(state, block);
     return block;
 }
 
 std::expected<MemBlockRef, SceInt32> reserve_block(MemState &mem, SysmemState &state, std::string_view name, const MemBlockTypeInfo &info, SceSize size, Address fixed_base) {
     const std::lock_guard<std::mutex> guard(state.mutex);
-    const auto base = place_block(state, mem, name, info, size, 0, fixed_base);
+    const auto base = place_block(state, mem, name, info, size, 0, fixed_base, 0);
     if (!base)
         return std::unexpected(base.error());
     map_to_guest(mem, *base, size, guest_perm(info.type));
@@ -327,6 +351,7 @@ MemBlockRef alloc_shared_block(MemState &mem, SysmemState &state, std::string_vi
     const MemBlockRef block = MemBlockRef::make(name, SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_R, PhyMemPart::Other, base, size, 0);
     // An app opens it by its name
     block->openable = true;
+    block->open_flags = MEMBLOCK_OPEN_RW;
     list_block(state, block);
     return block;
 }
@@ -338,6 +363,14 @@ SceInt32 open_block(KernelState &kernel, SysmemState &state, const MemBlockRef &
     return uid < 0 ? uid : 0;
 }
 
+// Whether the app holds a capability a block asks of its openers. Only capabilities 1 and 0x85 can be
+// checked, so an open that asks for any other one is refused.
+static bool has_open_capability(const KernelState &kernel, unsigned int bit) {
+    if (bit != 1 && bit != 0x85)
+        return false;
+    return kernel.self_auth_info && has_self_capability(*kernel.self_auth_info, bit);
+}
+
 std::expected<SceUID, SceInt32> open_client_block(KernelState &kernel, SysmemState &state, std::string_view name, SceUInt32 flags) {
     // Under the state's mutex, so the original keeps its UID until the opened block has one
     const std::lock_guard<std::mutex> guard(state.mutex);
@@ -347,6 +380,14 @@ std::expected<SceUID, SceInt32> open_client_block(KernelState &kernel, SysmemSta
     const MemBlockRef original = ref_cast<MemBlock>(object);
     if (!original)
         return std::unexpected(SCE_KERNEL_ERROR_INVALID_UID_CLASS);
+    for (unsigned int word = 0; word < original->capabilities.size(); word++) {
+        for (SceUInt32 mask = original->capabilities[word]; mask; mask &= mask - 1) {
+            if (!has_open_capability(kernel, word * 32 + std::countr_zero(mask)))
+                return std::unexpected(SCE_ERROR_ERRNO_ENOSYS);
+        }
+    }
+    if (flags & ~original->open_flags)
+        return std::unexpected(SCE_KERNEL_ERROR_ILLEGAL_MEMBLOCK_PERMISSION);
     SceUInt32 type = original->type;
     switch (original->type) {
     case SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW:
