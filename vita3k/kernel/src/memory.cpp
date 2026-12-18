@@ -64,7 +64,7 @@ static SceSize unit_of(const MemBlockTypeInfo &info) {
         return MEMBLOCK_PHYCONT_UNIT;
     if (info.attr & MEMBLOCK_TYPE_ATTR_CDRAM)
         return MEMBLOCK_CDRAM_UNIT;
-    return MEMBLOCK_UNIT;
+    return GUEST_PAGE_SIZE;
 }
 
 bool is_visible_type(SceKernelMemBlockType type) {
@@ -100,8 +100,8 @@ SceInt32 check_user_alignment(const MemBlockTypeInfo &info, SceSize alignment) {
         return SCE_KERNEL_ERROR_INVALID_ARGUMENT;
     // A section takes only an alignment under a page
     if (info.attr & MEMBLOCK_TYPE_ATTR_SECTION)
-        return alignment >= MEMBLOCK_UNIT ? SCE_KERNEL_ERROR_INVALID_ARGUMENT : 0;
-    if ((info.attr & MEMBLOCK_TYPE_ATTR_CDRAM) && alignment >= MEMBLOCK_UNIT && alignment < MEMBLOCK_CDRAM_UNIT)
+        return alignment >= GUEST_PAGE_SIZE ? SCE_KERNEL_ERROR_INVALID_ARGUMENT : 0;
+    if ((info.attr & MEMBLOCK_TYPE_ATTR_CDRAM) && alignment >= GUEST_PAGE_SIZE && alignment < MEMBLOCK_CDRAM_UNIT)
         return SCE_KERNEL_ERROR_NO_FREE_PHYSICAL_PAGE_CDRAM;
     return alignment > info.max_alignment ? SCE_KERNEL_ERROR_INVALID_ARGUMENT : 0;
 }
@@ -110,17 +110,6 @@ SceInt32 check_user_alignment(const MemBlockTypeInfo &info, SceSize alignment) {
 struct MemPartition {
     Address base;
     SceSize size;
-};
-
-// The index of a user partition in a code
-enum UserPartitionIndex : SceUInt32 {
-    SCE_KERNEL_USER_CDRAM = 9,
-    SCE_KERNEL_USER_SHARED = 10,
-    SCE_KERNEL_USER_IO = 11,
-    SCE_KERNEL_USER_MAIN = 12,
-    SCE_KERNEL_USER_UNCACHE = 13,
-    SCE_KERNEL_USER_CDIALOG = 14,
-    SCE_KERNEL_USER_CDIALOG_NC = 15,
 };
 
 // The user partitions by their index, empty for those no block goes in
@@ -135,16 +124,6 @@ static constexpr auto USER_PARTITIONS = [] {
     partitions[SCE_KERNEL_USER_CDIALOG_NC] = { USER_CDIALOG_NC_BASE, MiB(128) };
     return partitions;
 }();
-
-// The slot of a physical part in a code
-enum PhyMemPartSlot : SceUInt32 {
-    // ScePhyMemPartGame, for USER_MAIN_GAME_RW
-    SCE_PHYMEMPART_GAME_RW = 5,
-    SCE_PHYMEMPART_PHYCONT = 8,
-    SCE_PHYMEMPART_GAME_CDIALOG = 10,
-    SCE_PHYMEMPART_GAME = 11,
-    SCE_PHYMEMPART_GAME_CDRAM = 12,
-};
 
 // Returns the partition blocks of the row's type go in
 static const MemPartition &partition_of(const MemBlockTypeInfo &info) {
@@ -180,14 +159,16 @@ SceKernelMemBlockInfo MemBlock::info() const {
     return info;
 }
 
-// The bytes a physically contiguous run of size bytes takes: the next power of two under 1 MiB, and
-// the next whole MiB from there
-static SceSize phycont_run_size(SceSize size) {
+// The bytes a block of size bytes takes from its part. A physically contiguous run of main memory
+// takes the next power of two under 1 MiB, and the next whole MiB from there. CDRAM takes the size.
+static SceSize charge_size(PhyMemPart part, bool phycont, SceSize size) {
+    if (!phycont || part == PhyMemPart::GameCdram)
+        return size;
     return size < MiB(1) ? std::bit_ceil(size) : align(size, MiB(1));
 }
 
 SceSize MemBlock::charged_size() const {
-    return attr & MEMBLOCK_ATTR_PHYCONT ? phycont_run_size(mapped_size()) : mapped_size();
+    return charge_size(part, attr & MEMBLOCK_ATTR_PHYCONT, mapped_size());
 }
 
 // Lists a block over pages the caller took and charges it to its part, with the state's mutex held
@@ -296,25 +277,41 @@ std::expected<MemBlockRef, SceInt32> alloc_block(MemState &mem, SysmemState &sta
     const Address fixed_base = opt.attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_VBASE ? opt.vbase.address() : 0;
     SceSize alignment = opt.attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_ALIGNMENT ? opt.alignment : 0;
     const SceSize extra_low = opt.attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_EXTRA_LOW ? opt.extraLow : 0;
-    // The size is rounded up to a unit of 4 KiB, 64 KiB, 1 MiB or 16 MiB, and the block is aligned to it
-    if (opt.attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_ROUNDUP) {
-        constexpr SceSize UNITS[] = { KiB(4), KiB(64), MiB(1), MiB(16) };
-        if (!std::ranges::contains(UNITS, opt.roundupUnitSize))
-            return std::unexpected(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    const SceSize extra_high = opt.attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_EXTRA_HIGH ? opt.extraHigh : 0;
+    // Shared pages with no base block, the open restriction words on a block that can't be opened and a
+    // roundup unit other than 4 KiB, 64 KiB, 1 MiB or 16 MiB are refused
+    constexpr SceSize UNITS[] = { KiB(4), KiB(64), MiB(1), MiB(16) };
+    const bool refused = ((opt.attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_SHARE_PHYPAGE) && !(opt.attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_BASE))
+        || ((opt.attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_0x20) && !(opt.attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_ENABLE_OPEN))
+        || ((opt.attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_ROUNDUP) && !std::ranges::contains(UNITS, opt.roundupUnitSize));
+    const bool cdram = info.attr & MEMBLOCK_TYPE_ATTR_CDRAM;
+    if (refused && !cdram)
+        return std::unexpected(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    // The size is rounded up to the unit, and the block is aligned to it
+    if (!refused && (opt.attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_ROUNDUP)) {
         size = align(size, opt.roundupUnitSize);
         alignment = std::max(alignment, opt.roundupUnitSize);
     }
     const PhyMemPart part = part_of(info);
     const bool phycont = opt.attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_PHYCONT;
     const std::lock_guard<std::mutex> guard(state.mutex);
-    // A block takes its size from its part, but for its extra low bytes
-    const SceSize charge = phycont ? phycont_run_size(size - extra_low) : size - extra_low;
+    // A block takes its size from its part, but for its extra bytes
+    const SceSize mapped_size = size - extra_low - extra_high;
+    const SceSize charge = charge_size(part, phycont, mapped_size);
     const auto base = place_block(state, mem, name, info, size, alignment, fixed_base, charge);
     if (!base)
         return std::unexpected(base.error());
-    // The extra low bytes stay with no pages for the app
-    map_to_guest(mem, *base + extra_low, size - extra_low, guest_perm(info.type));
-    const MemBlockRef block = MemBlockRef::make(name, info.type, part, *base, size, extra_low);
+    // A CDRAM block takes its units before its options are checked, and a refused one leaks them. Vita3K
+    // keeps this leak on purpose, since an app sees it: the free CDRAM size stays lower by the block's
+    // size until the process ends. The units stay taken and charged, and only the range is freed.
+    if (refused) {
+        deallocate(mem, *base);
+        state.part_used[static_cast<size_t>(part)] += size;
+        return std::unexpected(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    }
+    // The extra bytes stay with no pages for the app
+    map_to_guest(mem, *base + extra_low, mapped_size, guest_perm(info.type));
+    const MemBlockRef block = MemBlockRef::make(name, info.type, part, *base, size, extra_low, extra_high);
     if (phycont)
         block->attr |= MEMBLOCK_ATTR_PHYCONT;
     block->openable = opt.attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_ENABLE_OPEN;
@@ -335,20 +332,20 @@ std::expected<MemBlockRef, SceInt32> reserve_block(MemState &mem, SysmemState &s
     if (!base)
         return std::unexpected(base.error());
     map_to_guest(mem, *base, size, guest_perm(info.type));
-    const MemBlockRef block = MemBlockRef::make(name, info.type, part_of(info), *base, size, 0);
+    const MemBlockRef block = MemBlockRef::make(name, info.type, part_of(info), *base, size, 0, 0);
     list_block(state, block);
     return block;
 }
 
 MemBlockRef alloc_shared_block(MemState &mem, SysmemState &state, std::string_view name, SceSize size) {
     const MemPartition &partition = USER_PARTITIONS[SCE_KERNEL_USER_SHARED];
-    size = align(size, MEMBLOCK_UNIT);
+    size = align(size, GUEST_PAGE_SIZE);
     const std::lock_guard<std::mutex> guard(state.mutex);
-    const Address base = allocate(mem, partition.base, partition.size, size, MEMBLOCK_UNIT, name);
+    const Address base = allocate(mem, partition.base, partition.size, size, GUEST_PAGE_SIZE, name);
     if (!base)
         return nullptr;
     map_to_guest(mem, base, size, MemPerm::ReadOnly);
-    const MemBlockRef block = MemBlockRef::make(name, SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_R, PhyMemPart::Other, base, size, 0);
+    const MemBlockRef block = MemBlockRef::make(name, SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_R, PhyMemPart::Other, base, size, 0, 0);
     // An app opens it by its name
     block->openable = true;
     block->open_flags = MEMBLOCK_OPEN_RW;
@@ -418,7 +415,7 @@ std::expected<SceUID, SceInt32> open_client_block(KernelState &kernel, SysmemSta
 
     char client_name[SCE_UID_NAMELEN + 1];
     const auto name_end = fmt::format_to_n(client_name, SCE_UID_NAMELEN, "SceClient:{}", name).out;
-    const MemBlockRef client = MemBlockRef::make(std::string_view(client_name, name_end), info->type, PhyMemPart::Other, original->vbase, original->size, original->extra_low);
+    const MemBlockRef client = MemBlockRef::make(std::string_view(client_name, name_end), info->type, PhyMemPart::Other, original->vbase, original->size, original->extra_low, original->extra_high);
     return kernel.objects.add(client, kernel.get_next_uid());
 }
 
@@ -489,13 +486,13 @@ bool is_executable_range(SysmemState &state, Address addr, SceSize size) {
     // Each block that holds a part of the range, from its start
     for (Address cur = addr;;) {
         const MemBlockRef block = state.find_containing(cur);
-        if (!block || cur < block->mapped_base() || !(block->attr & MEMBLOCK_ATTR_MAPPED))
+        if (!block || cur - block->mapped_base() >= block->mapped_size() || !(block->attr & MEMBLOCK_ATTR_MAPPED))
             return false;
         const SceUInt32 access = (block->type & MEMBLOCK_TYPE_USER_ACCESS_MASK) >> MEMBLOCK_TYPE_USER_ACCESS_SHIFT;
         if (access != (SCE_KERNEL_MEMORY_ACCESS_R | SCE_KERNEL_MEMORY_ACCESS_X))
             return false;
-        // The bytes of the block from cur on, the rest of the range goes on in the next block
-        const SceSize left = block->size - (cur - block->vbase);
+        // The mapped bytes of the block from cur on, the rest of the range goes on in the next block
+        const SceSize left = block->mapped_size() - (cur - block->mapped_base());
         if (last - cur < left)
             return true;
         cur += left;
