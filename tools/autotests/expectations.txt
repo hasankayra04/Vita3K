@@ -40,7 +40,7 @@ audioout                        crash    # audio port size, rate and format chec
 audioout_release_ids            fail     # a release of an id that was never opened or is past the port ids gives 0x80260003
 audioout_threads                fail     # a port's config reads back 0 for its length, frequency and mode, and the rest count and output timing differ
 cache_mount                     fail     # sceAppUtilCacheMount's init and mount checks, cache0: before a mount
-call_with_change_stack          fail     # a call that switches to a new stack doesn't run the function or return its value
+call_with_change_stack          pass
 callback                        pass
 callback_after_wake             skip     # threads ignore their core and priority, so whether the woken thread ran before the notify is a race
 callback_after_wake_more        fail     # threads ignore their core and priority, so T runs on after the wake, its callback runs at the check or never, and the notify fails once T deleted it
@@ -152,8 +152,8 @@ chstat_bits                     pass
 chstat_size_limits              pass
 claim_races                     fail     # a thread whose wait ended reports RUNNING or DORMANT instead of READY until it runs
 claim_races_more                fail     # a woken thread runs at once, so it has ended when the main thread reads its status
-clib_dprintf_counts             fail     # sceClibDprintf returns 0 and writes nothing, whatever the descriptor or the length
-clib_memcmp_word_values         fail     # sceClibMemcmp returns the difference of the first bytes that differ, not -1 or 1 for a compare of whole words
+clib_dprintf_counts             pass
+clib_memcmp_word_values         pass
 clocks                          pass
 component_count_rules           pass
 cond                            pass
@@ -436,7 +436,7 @@ lw_cond_work_words              pass
 lw_copied_work_kernel_paths     pass
 lw_deleted_work_contended       pass
 lw_hand_built_work_areas        pass
-lw_hand_built_work_edits        fail     # a count edit in a hand built work area isn't read back by info or unlock
+lw_hand_built_work_edits        pass
 lw_info_by_id_uid               fail     # the uid the lightweight condition variable info by UID reports
 lw_info_size_limits             pass
 lw_mixed_ops_stress             pass
@@ -583,13 +583,22 @@ module_thread_params            pass
 motion_sampling_state           pass
 msgpipe                         pass
 msgpipe_async                   fail     # message pipe sends and receives that don't wait
+msgpipe_async_cb_after_error    fail     # a DONT_WAIT call never waits, so 255 pending receives aren't accepted and the limit isn't reached, and an unmapped list runs no callback
+msgpipe_async_closed_uid        fail     # a DONT_WAIT receive runs at once and fails on an empty pipe, so no receiver waits on the blocker pipe
+msgpipe_async_delete_waiting    fail     # a DONT_WAIT receive on an empty pipe fails with 0x80028223 instead of waiting, so no receiver waits before the delete
+msgpipe_async_empty_pieces      fail     # a DONT_WAIT receive runs at once and fails on an empty pipe, so no receiver waits on the blocker pipe
+msgpipe_async_large_list        fail     # a DONT_WAIT send of 0x80000 pieces is accepted instead of failing with 0x8002710B
 msgpipe_async_partial_receive   fail     # message pipe calls with DONT_WAIT finish at once like a try instead of in the background
 msgpipe_async_pending_limit     fail     # message pipe calls with DONT_WAIT FULL finish at once instead of in the background
 msgpipe_async_pending_limit_rounds fail     # message pipe calls with DONT_WAIT FULL finish at once instead of in the background
 msgpipe_async_piece_error       fail     # DONT_WAIT FULL sends return their error at once instead of in an error event
+msgpipe_async_priority_snapshot fail     # a DONT_WAIT receive on an empty pipe fails with 0x80028223 instead of queueing at its caller's priority
+msgpipe_async_queued_timeout    fail     # a DONT_WAIT receive on an empty pipe fails with 0x80028223 instead of waiting, so no blocker receive waits
+msgpipe_async_send_order        fail     # a DONT_WAIT send to a full pipe isn't accepted, so no sender waits and none of those messages arrive
 msgpipe_async_unmapped_args     fail     # DONT_WAIT runs at once like a try, with no later call that reads the timeout and the pieces and reports a bad one in the error bit
 msgpipe_async_vector_check_order pass
 msgpipe_async_wakes_receiver    pass
+msgpipe_async_worker_count      fail     # a DONT_WAIT receive on an empty pipe fails instead of waiting, so no receiver waits on the pipe
 msgpipe_async_wrong_uid         fail     # a DONT_WAIT FULL send checks the UID before it returns
 msgpipe_auto_reset_data_exist   pass
 msgpipe_buffer_total            fail     # no cap on a process's total message pipe buffer bytes
@@ -745,7 +754,7 @@ outside_mask_rerun              fail     # threads ignore their core
 owner_end                       pass
 owner_end_more                  pass
 owner_exit_opened_only_mutex    pass
-path_call_orders                fail     # sceIoSync by path is not implemented
+path_call_orders                pass
 path_copy_in                    pass
 path_device_prefix              fail     # ./ names in front of a device name aren't skipped, and a path that starts with a separator gives 0x80010013
 path_device_prefix_calls        pass
@@ -801,8 +810,8 @@ release_preempt_more            fail     # wakes don't preempt the waker
 remote_change_preempt           fail     # threads are never STANDBY and ignore their core
 remote_lower_to_ready_tie       fail     # threads ignore their core and priority
 remote_priority_change          fail     # threads ignore their core and priority
-remote_process_time_arg_order   fail     # sceKernelGetRemoteProcessTime takes any UID as the pid and its time is behind the process time
-remote_process_time_own_pid     fail     # the remote process time doesn't advance with the process time
+remote_process_time_arg_order   pass
+remote_process_time_own_pid     pass
 remote_raise_to_running_tie     fail     # threads ignore their core and priority
 remote_same_priority_ready      fail     # threads are never STANDBY and ignore their core and priority, so T and U end before the gate lifts
 rename_bare_new_name            fail     # a rename to a name with no device part is refused
@@ -851,7 +860,7 @@ rwlock_requeue_writers          pass
 rwlock_wake_counts              fail     # woken threads aren't READY before they run
 rwlock_wake_order               pass
 savedata_slot_id                fail     # save data slot ID range checks
-sdk_version_low_bits            fail     # sceKernelGetAllowedSdkVersionOnSystem returns 0
+sdk_version_low_bits            pass
 self_lower_order                fail     # a thread that lowers itself doesn't go to the head of its new priority
 self_mask_change_busy_target    fail     # threads ignore their core, so a self affinity change onto a busy core returns at once
 self_mask_change_yield          fail     # a self affinity change to a new mask doesn't yield to the other thread
@@ -866,6 +875,7 @@ sema_poll_negative              pass
 sema_requeue_wake               pass
 sema_signal_serve_order         pass
 sema_take_past_waiters          pass
+sema_timeout_then_fresh_wait    pass
 sema_waits                      pass
 semaphore                       pass
 shader_patcher_callback         pass
@@ -931,7 +941,7 @@ suspend_vm_syscall_boundary     pass
 suspend_wake_status_at_once     skip     # whether a woken waiter suspended for VM still shows READY or already parked as SUSPENDED is a race, and so is its relock
 suspend_wake_status_kinds       skip     # whether a woken waiter suspended for VM still shows READY or already parked as SUSPENDED is a race
 suspended_nonobject_waits       pass
-sw_version_size_field           fail     # sceKernelGetSystemSwVersion takes any size in its info struct
+sw_version_size_field           pass
 sync_chstat_pread_dread         pass
 sync_object_memory_cost         fail     # kernel objects take no main memory
 syscall_block_page_end          pass
@@ -939,13 +949,13 @@ syscall_callee_saved            pass
 syscall_exit_after_wake         skip     # the readied thread runs on its own host thread, so whether it runs during the spin, and so the order of the steps, is a race
 syscall_io_blocks               pass
 syscall_io_calls                fail     # Vita3K answers the 0x3001 free space query the test expects refused
-syscall_io_path_blocks          crash    # the io syscalls don't check their argument blocks, sync on a missing device gives 0 and lseek with no block crashes
+syscall_io_path_blocks          pass
 syscall_lw_mutex_lock           pass
 syscall_module_bad_blocks       pass
 syscall_module_block_page_end   pass
 syscall_module_blocks           pass
 syscall_module_checks           pass
-syscall_module_flags            fail     # module open and close ignore the flags and give 0 for unknown modules and missing paths
+syscall_module_flags            pass
 syscall_msgpipe_blocks          fail     # a read only result word isn't refused, and a freed block lookup gives 0x80024700
 syscall_msgpipe_create_block    pass
 syscall_process_startup         fail     # no libkernel registers its addresses before the test, there is no SceLibKernel module, and the timer registers address is 0
@@ -970,10 +980,10 @@ sysmodule_with_arg_flags_before_id fail     # the WithArg load and unload ignore
 sysmodule_with_arg_refused_result fail     # a refused WithArg load or unload gives other errors and leaves the result word alone
 system_font_blocks              fail     # the system fonts are only memory blocks when the font package is installed, and an opened block has the address of its original
 system_font_free_budget         fail     # the system font blocks exist only when the font package is installed
-system_info                     fail     # the active CPU mask, size checks and per-core counters
+system_info                     fail     # the per-core counters stay 0, Vita3K counts neither thread switches nor idle time
 system_info_counters            fail     # core 0 never goes idle, so its idle and wake counters stay flat
 system_param_checks             crash    # the system param calls before sceAppUtilInit give 0, and a later case crashes Vita3K
-system_time_direct              fail     # the system time syscall reads another clock than sceKernelGetSystemTimeWide, and the info syscall writes nothing and doesn't check its sizes
+system_time_direct              pass
 thread                          pass
 thread_call_states              fail     # a thread ready behind a gate reports RUNNING where the Vita reports READY
 thread_change_attr              pass
@@ -1099,7 +1109,7 @@ thread_vm_exception_wait        fail     # the VM exception wait calls are not i
 thread_vm_fault_resume          fail     # a data abort in a thread isn't given as a fault record and doesn't suspend the thread
 thread_vm_undefined             fail     # an undefined instruction in a VM thread doesn't end the process, the worker just stops and the wait returns
 thread_wait_id_idle             fail     # a thread that can run but hasn't reports RUNNING instead of READY
-thread_zero_mask_lifecycle      fail     # a zero affinity mask reads back as 0x70000 where the Vita reads 0
+thread_zero_mask_lifecycle      pass
 timeout_copy_order              fail     # an opened block shares its original's address, so a timeout in a block opened read only can be written
 timeout_copy_unmapped           pass
 timeout_left_kinds              pass
@@ -1117,7 +1127,8 @@ timer_cancel_clear_valid        pass
 timer_cancel_event_keeps_firing pass
 timer_cancel_with_set_pattern   pass
 timer_clear_mask_pattern        pass
-timer_count_minus_one_start     fail     # a timer whose count is -1 fires its event as soon as it starts
+timer_count_far_past            pass
+timer_count_minus_one_start     pass
 timer_create_attr_mask          pass
 timer_delete_event              pass
 timer_edges                     pass
@@ -1126,8 +1137,10 @@ timer_event_interval_zero       pass
 timer_event_replaced_armed      pass
 timer_event_retype_started      pass
 timer_event_schedule_offset     pass
+timer_event_under_short_waits   pass
 timer_event_wakes_all           pass
 timer_failed_calls_tpidruro     pass
+timer_info_base_steps           pass
 timer_info_cancel               pass
 timer_info_opened_attr          pass
 timer_info_stop_fire_cancel     pass

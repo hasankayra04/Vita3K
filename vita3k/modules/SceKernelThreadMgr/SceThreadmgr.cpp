@@ -25,6 +25,7 @@
 #include <kernel/sync_primitives.h>
 #include <kernel/types.h>
 #include <packages/functions.h>
+#include <util/time.h>
 
 #include <chrono>
 #include <span>
@@ -33,12 +34,6 @@
 
 #include <util/tracy.h>
 TRACY_MODULE_NAME(SceThreadmgr);
-
-inline static uint64_t get_current_time() {
-    return std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::high_resolution_clock::now().time_since_epoch())
-        .count();
-}
 
 // The start of an info syscall. The user library passes the size of the info in a block, and that
 // many bytes of the info are copied in before the UID is looked up. A NULL info copies nothing.
@@ -767,6 +762,9 @@ static SceInt32 lw_mutex_info(KernelState &kernel, const MemState &mem, SceUID u
     SceKernelLwMutexInfo full;
     if (const SceInt32 error = found->info(mem, full))
         return error;
+    // An owner word above 0 without bit 30 is no user UID, so the owner lookup fails and the info stays as it was
+    if (full.currentOwnerId > 0 && !(full.currentOwnerId & 0x40000000))
+        return SCE_KERNEL_ERROR_INVALID_UID;
     fill_info(info, full);
     // The UID the app used, whatever size it asked for
     info.uid = uid;
@@ -899,14 +897,35 @@ EXPORT(SceInt32, _sceKernelGetSemaInfo, SceUID semaId, Ptr<SceKernelSemaInfo> pI
     return result < 0 ? RET_ERROR(result) : result;
 }
 
-EXPORT(int, _sceKernelGetSystemInfo) {
-    TRACY_FUNC(_sceKernelGetSystemInfo);
-    return UNIMPLEMENTED();
+// The four cores are active, and a syscall gets the mask in the bits of the affinity masks
+constexpr SceUInt32 SYSTEM_ACTIVE_CPU_MASK = 0xF << 16;
+
+// The counters of each core stay 0, since Vita3K counts neither thread switches nor idle time
+static SceInt32 system_info(Ptr<SceKernelSystemInfo> user_info, SceKernelSystemInfo &info) {
+    if (const SceInt32 error = check_info(user_info, info))
+        return error;
+    SceKernelSystemInfo full{};
+    full.activeCpuMask = SYSTEM_ACTIVE_CPU_MASK;
+    fill_info(info, full);
+    return SCE_KERNEL_OK;
 }
 
+EXPORT(SceInt32, _sceKernelGetSystemInfo, Ptr<SceKernelSystemInfo> pInfo, Ptr<const SceKernelInfoSizeOpt> pOpt) {
+    TRACY_FUNC(_sceKernelGetSystemInfo, pInfo, pOpt);
+    SceKernelSystemInfo info{};
+    SceSize size = 0;
+    if (const SceInt32 error = copy_info_in(emuenv.mem, pInfo, pOpt, info, size))
+        return RET_ERROR(error);
+    const SceInt32 result = copy_info_out(emuenv.mem, pInfo, info, size, system_info(pInfo, info));
+    return result < 0 ? RET_ERROR(result) : result;
+}
+
+// A NULL time is refused before the time is read
 EXPORT(int, _sceKernelGetSystemTime, Ptr<SceKernelSysClock> time) {
     TRACY_FUNC(_sceKernelGetSystemTime, time);
-    const SceKernelSysClock now = get_current_time();
+    if (!time)
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+    const SceKernelSysClock now = util::steady_time_us();
     if (!copy_to_guest(emuenv.mem, time.address(), &now, sizeof(now)))
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
     return SCE_KERNEL_OK;
@@ -1191,7 +1210,7 @@ EXPORT(SceInt32, _sceKernelLockReadRWLock, SceUID lock_id, Ptr<SceUInt32> timeou
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
     SceInt32 result;
     if (const RWLockRef rwlock = emuenv.kernel.objects.find<RWLock>(lock_id))
-        result = rwlock->acquire_read(*emuenv.kernel.get_thread(thread_id), timeout ? &time_left : nullptr, false);
+        result = rwlock->acquire(*emuenv.kernel.get_thread(thread_id), false, timeout ? &time_left : nullptr, false);
     else
         result = RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
     if (!copy_timeout_out(emuenv.mem, timeout, time_left))
@@ -1206,7 +1225,7 @@ EXPORT(SceInt32, _sceKernelLockReadRWLockCB, SceUID lock_id, Ptr<SceUInt32> time
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
     SceInt32 result;
     if (const RWLockRef rwlock = emuenv.kernel.objects.find<RWLock>(lock_id))
-        result = rwlock->acquire_read(*emuenv.kernel.get_thread(thread_id), timeout ? &time_left : nullptr, true);
+        result = rwlock->acquire(*emuenv.kernel.get_thread(thread_id), false, timeout ? &time_left : nullptr, true);
     else
         result = RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
     if (!copy_timeout_out(emuenv.mem, timeout, time_left))
@@ -1221,7 +1240,7 @@ EXPORT(SceInt32, _sceKernelLockWriteRWLock, SceUID lock_id, Ptr<SceUInt32> timeo
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
     SceInt32 result;
     if (const RWLockRef rwlock = emuenv.kernel.objects.find<RWLock>(lock_id))
-        result = rwlock->acquire_write(*emuenv.kernel.get_thread(thread_id), timeout ? &time_left : nullptr, false);
+        result = rwlock->acquire(*emuenv.kernel.get_thread(thread_id), true, timeout ? &time_left : nullptr, false);
     else
         result = RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
     if (!copy_timeout_out(emuenv.mem, timeout, time_left))
@@ -1236,7 +1255,7 @@ EXPORT(SceInt32, _sceKernelLockWriteRWLockCB, SceUID lock_id, Ptr<SceUInt32> tim
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
     SceInt32 result;
     if (const RWLockRef rwlock = emuenv.kernel.objects.find<RWLock>(lock_id))
-        result = rwlock->acquire_write(*emuenv.kernel.get_thread(thread_id), timeout ? &time_left : nullptr, true);
+        result = rwlock->acquire(*emuenv.kernel.get_thread(thread_id), true, timeout ? &time_left : nullptr, true);
     else
         result = RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
     if (!copy_timeout_out(emuenv.mem, timeout, time_left))
@@ -2302,7 +2321,7 @@ EXPORT(int, sceKernelGetProcessId) {
 
 EXPORT(uint64_t, sceKernelGetSystemTimeWide) {
     TRACY_FUNC(sceKernelGetSystemTimeWide);
-    return get_current_time();
+    return util::steady_time_us();
 }
 
 EXPORT(SceInt32, sceKernelGetThreadCpuAffinityMask, SceUID thid) {
@@ -2634,7 +2653,7 @@ EXPORT(SceInt32, sceKernelTryLockReadRWLock, SceUID lock_id) {
     const RWLockRef rwlock = emuenv.kernel.objects.find<RWLock>(lock_id);
     if (!rwlock)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
-    return rwlock->try_acquire_read(*emuenv.kernel.get_thread(thread_id));
+    return rwlock->try_acquire(*emuenv.kernel.get_thread(thread_id), false);
 }
 
 EXPORT(SceInt32, sceKernelTryLockWriteRWLock, SceUID lock_id) {
@@ -2642,7 +2661,7 @@ EXPORT(SceInt32, sceKernelTryLockWriteRWLock, SceUID lock_id) {
     const RWLockRef rwlock = emuenv.kernel.objects.find<RWLock>(lock_id);
     if (!rwlock)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
-    return rwlock->try_acquire_write(*emuenv.kernel.get_thread(thread_id));
+    return rwlock->try_acquire(*emuenv.kernel.get_thread(thread_id), true);
 }
 
 EXPORT(int, sceKernelUnlockMutex, SceUID mutexid, int unlock_count) {
@@ -2658,7 +2677,7 @@ EXPORT(int, sceKernelUnlockReadRWLock, SceUID lock_id) {
     const RWLockRef rwlock = emuenv.kernel.objects.find<RWLock>(lock_id);
     if (!rwlock)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
-    return rwlock->release_read(*emuenv.kernel.get_thread(thread_id));
+    return rwlock->release(*emuenv.kernel.get_thread(thread_id), false);
 }
 
 EXPORT(int, sceKernelUnlockWriteRWLock, SceUID lock_id) {
@@ -2666,7 +2685,7 @@ EXPORT(int, sceKernelUnlockWriteRWLock, SceUID lock_id) {
     const RWLockRef rwlock = emuenv.kernel.objects.find<RWLock>(lock_id);
     if (!rwlock)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
-    return rwlock->release_write(*emuenv.kernel.get_thread(thread_id));
+    return rwlock->release(*emuenv.kernel.get_thread(thread_id), true);
 }
 
 EXPORT(SceInt32, sceKernelUnregisterCallbackFromEvent, SceUID event_id, SceUID callback_id) {

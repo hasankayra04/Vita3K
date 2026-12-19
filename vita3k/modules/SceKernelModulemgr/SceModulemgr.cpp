@@ -31,6 +31,9 @@ TRACY_MODULE_NAME(SceModulemgr);
 // The size of the copy a module syscall makes of its path, with the terminator
 constexpr SceSize MODULE_PATH_SIZE = 0x400;
 
+// The system software version Vita3K reports, 3.65
+constexpr SceUInt SYSTEM_SW_VERSION = 0x03650011;
+
 // Copies a module path from the app to out. A byte the app can't read gives INVALID_MEMORY_ACCESS
 // and a path with no terminator in its first MODULE_PATH_SIZE bytes gives NAMETOOLONG.
 static int copy_module_path(const MemState &mem, Ptr<const char> path, std::array<char, MODULE_PATH_SIZE> &out) {
@@ -40,11 +43,6 @@ static int copy_module_path(const MemState &mem, Ptr<const char> path, std::arra
     if (length == static_cast<int>(out.size()))
         return SCE_KERNEL_ERROR_MODULEMGR_NAMETOOLONG;
     return SCE_KERNEL_OK;
-}
-
-EXPORT(int, _sceKernelCloseModule) {
-    TRACY_FUNC(_sceKernelCloseModule);
-    return UNIMPLEMENTED();
 }
 
 // The size at the start of the option is copied in first, then the path
@@ -95,9 +93,43 @@ EXPORT(SceUID, _sceKernelLoadStartModule, Ptr<const char> path, SceSize args, Pt
     return write_status(emuenv, export_name, block.status, status, result);
 }
 
-EXPORT(int, _sceKernelOpenModule) {
-    TRACY_FUNC(_sceKernelOpenModule);
-    return UNIMPLEMENTED();
+// Open takes only the flags 0, 0x10 and 0x100000, checked before the path is copied. The shared
+// load past the checks isn't implemented.
+EXPORT(SceUID, _sceKernelOpenModule, Ptr<const char> path, SceSize args, Ptr<const void> argp, Ptr<const SceKernelModuleCall_opt> opt) {
+    TRACY_FUNC(_sceKernelOpenModule, path, args, argp, opt);
+    SceKernelModuleCall_opt block;
+    if (!copy_from_guest(emuenv.mem, &block, opt.address(), sizeof(block)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    if (is_unreadable(emuenv.mem, block.option, sizeof(SceSize)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    SceUID result;
+    std::array<char, MODULE_PATH_SIZE> module_path;
+    if (block.flags != 0 && block.flags != 0x10 && block.flags != 0x100000)
+        result = RET_ERROR(SCE_KERNEL_ERROR_INVALID_FLAGS);
+    else if (const int error = copy_module_path(emuenv.mem, path, module_path); error < 0)
+        result = RET_ERROR(error);
+    else
+        result = UNIMPLEMENTED();
+    return write_status(emuenv, export_name, block.status, 0, result);
+}
+
+// Close looks the module id up before it checks the flags, and takes no flags. The stop and unload
+// past the checks isn't implemented.
+EXPORT(int, _sceKernelCloseModule, SceUID uid, SceSize args, Ptr<const void> argp, Ptr<const SceKernelModuleCall_opt> opt) {
+    TRACY_FUNC(_sceKernelCloseModule, uid, args, argp, opt);
+    SceKernelModuleCall_opt block;
+    if (!copy_from_guest(emuenv.mem, &block, opt.address(), sizeof(block)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    if (is_unreadable(emuenv.mem, block.option, sizeof(SceSize)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    int result;
+    if (!lock_and_find(uid, emuenv.kernel.loaded_modules, emuenv.kernel.mutex))
+        result = RET_ERROR(SCE_KERNEL_ERROR_INVALID_UID);
+    else if (block.flags)
+        result = RET_ERROR(SCE_KERNEL_ERROR_INVALID_FLAGS);
+    else
+        result = UNIMPLEMENTED();
+    return write_status(emuenv, export_name, block.status, 0, result);
 }
 
 EXPORT(int, _sceKernelStartModule, SceUID uid, SceSize args, Ptr<const void> argp, Ptr<const SceKernelModuleCall_opt> opt) {
@@ -165,9 +197,10 @@ EXPORT(int, _sceKernelUnloadModule, SceUID uid, SceUInt32 flags, const void *pOp
     return unload_module(emuenv, uid);
 }
 
-EXPORT(int, sceKernelGetAllowedSdkVersionOnSystem) {
+// The system version with every bit of its build number set
+EXPORT(SceUInt32, sceKernelGetAllowedSdkVersionOnSystem) {
     TRACY_FUNC(sceKernelGetAllowedSdkVersionOnSystem);
-    return UNIMPLEMENTED();
+    return SYSTEM_SW_VERSION | 0xFFF;
 }
 
 EXPORT(int, sceKernelGetLibraryInfoByNID) {
@@ -241,9 +274,22 @@ EXPORT(int, sceKernelGetModuleList, int flags, Ptr<SceUID> modids, Ptr<SceSize> 
     return SCE_KERNEL_OK;
 }
 
-EXPORT(int, sceKernelGetSystemSwVersion) {
-    TRACY_FUNC(sceKernelGetSystemSwVersion);
-    return UNIMPLEMENTED();
+// Only the size word is copied in, and the whole info goes back when the size is right
+EXPORT(int, sceKernelGetSystemSwVersion, Ptr<SceKernelSystemSwVersion> info) {
+    TRACY_FUNC(sceKernelGetSystemSwVersion, info);
+    SceKernelSystemSwVersion version{};
+    if (!copy_from_guest(emuenv.mem, &version.size, info.address(), sizeof(version.size)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    if (version.size != sizeof(version))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    // The version string is the major and minor numbers of the version's top half, "3.65"
+    const SceUInt major = ((SYSTEM_SW_VERSION >> 28) & 0xF) * 10 + ((SYSTEM_SW_VERSION >> 24) & 0xF);
+    const SceUInt minor = ((SYSTEM_SW_VERSION >> 20) & 0xF) * 10 + ((SYSTEM_SW_VERSION >> 16) & 0xF);
+    fmt::format_to_n(version.versionString, sizeof(version.versionString) - 1, "{}.{:02}", major, minor);
+    version.version = SYSTEM_SW_VERSION;
+    if (!copy_to_guest(emuenv.mem, info.address(), &version, sizeof(version)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return SCE_KERNEL_OK;
 }
 
 EXPORT(int, sceKernelInhibitLoadingModule) {
