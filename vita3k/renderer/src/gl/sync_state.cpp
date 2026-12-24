@@ -560,7 +560,7 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
                 std::uint32_t swizz_raw = 0;
 
                 texture_as_surface = state.surface_cache.retrieve_color_surface_texture_handle(
-                    state, width, height, stride_in_pixels, format_target_of_texture, Ptr<void>(data_addr),
+                    state, mem, width, height, stride_in_pixels, format_target_of_texture, Ptr<void>(data_addr),
                     SurfaceTextureRetrievePurpose::SAMPLING, swizz_raw, nullptr, nullptr, texture.gamma_mode != 0);
 
                 swizzle_surface = color::translate_swizzle(static_cast<SceGxmColorFormat>(format_target_of_texture | swizz_raw));
@@ -637,10 +637,12 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
         }
 
         if (base_format != SCE_GXM_TEXTURE_BASE_FORMAT_X8U24) {
-            // a surface keeps the components apart, unlike the packed upload of a U4U4U4U4 texture
-            const SceGxmTextureFormat swizzle_format = (base_format == SCE_GXM_TEXTURE_BASE_FORMAT_U4U4U4U4)
-                ? static_cast<SceGxmTextureFormat>(SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8 | (format & SCE_GXM_TEXTURE_SWIZZLE_MASK))
-                : format;
+            // a surface keeps the components apart, unlike the packed upload of a U4U4U4U4 or U5U6U5 texture
+            SceGxmTextureFormat swizzle_format = format;
+            if (base_format == SCE_GXM_TEXTURE_BASE_FORMAT_U4U4U4U4)
+                swizzle_format = static_cast<SceGxmTextureFormat>(SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8 | (format & SCE_GXM_TEXTURE_SWIZZLE_MASK));
+            else if (base_format == SCE_GXM_TEXTURE_BASE_FORMAT_U5U6U5)
+                swizzle_format = static_cast<SceGxmTextureFormat>(SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8 | (format & SCE_GXM_TEXTURE_SWIZZLE_MASK));
             const GLint *swizzle = texture::translate_swizzle(swizzle_format);
 
             if (swizzle) {
@@ -678,7 +680,7 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
             }
         }
     } else {
-        state.complete_readbacks_overlapping(mem, data_addr, data_addr + renderer::texture::texture_source_size(texture));
+        renderer::texture::finish_writes_to_texture(state, mem, texture);
         if (config.texture_cache) {
             state.texture_cache.cache_and_bind_texture(texture, mem);
         } else {
