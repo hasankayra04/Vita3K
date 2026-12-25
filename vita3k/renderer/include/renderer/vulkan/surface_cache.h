@@ -21,7 +21,6 @@
 #include <mem/ptr.h>
 #include <renderer/completion.h>
 #include <renderer/gxm_types.h>
-#include <renderer/surface_tracking.h>
 #include <util/containers.h>
 #include <vkutil/objects.h>
 
@@ -120,11 +119,6 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
 
     // only used when upscaling is enabled, to downscale the image first
     std::unique_ptr<vkutil::Image> blit_image;
-
-    // the CPU accesses to the memory of the surface, null if they can't be tracked
-    std::shared_ptr<SurfaceTracking> tracking;
-    // A transfer wrote to the surface after its last scene
-    bool written_by_transfer = false;
 };
 
 struct DepthSurfaceView {
@@ -204,8 +198,13 @@ private:
     // destroy all framebuffers using view as their color or depth-stencil
     void destroy_framebuffers(vk::ImageView view);
 
+    // The image of guest size that an upscaled surface is copied through, ready to be written to
+    vkutil::Image &prepare_blit_image(vk::CommandBuffer cmd_buffer, ColorSurfaceCacheInfo &info);
+    // Copies the surface from guest memory to its image, before the draws of the scene. False if it can't.
+    bool load_color_surface(MemState &mem, ColorSurfaceCacheInfo &info, const ColorSurfaceDesc &surface);
     void init_color_surface_image(vkutil::Image &image, bool storage, uint32_t mip_levels);
 
+    void destroy_casted_textures(ColorSurfaceCacheInfo &info);
     void destroy_surface(ColorSurfaceCacheInfo &info);
     void destroy_surface(DepthStencilSurfaceCacheInfo &info);
 
@@ -238,7 +237,7 @@ public:
     void cleanup();
 
     SurfaceRetrieveResult retrieve_color_surface_for_framebuffer(MemState &mem, SceGxmColorSurface *color);
-    std::optional<TextureLookupResult> retrieve_color_surface_as_texture(const SceGxmTexture &texture, const SceGxmColorBaseFormat base_format, TextureViewport *texture_viewport, bool base_level_only);
+    std::optional<TextureLookupResult> retrieve_color_surface_as_texture(Address surface, const SceGxmTexture &texture, const SceGxmColorBaseFormat base_format, TextureViewport *texture_viewport, bool base_level_only);
 
     SurfaceRetrieveResult retrieve_depth_stencil_for_framebuffer(SceGxmDepthStencilSurface *depth_stencil, const uint32_t width, const uint32_t height);
     std::optional<TextureLookupResult> retrieve_depth_stencil_as_texture(const SceGxmTexture &texture, TextureViewport *texture_viewport);
@@ -250,8 +249,6 @@ public:
     std::optional<ColorStore> prepare_color_store(const ColorSurfaceDesc &surface);
     // Records the copy of the image for the store, after the draws
     void start_color_store(vk::CommandBuffer cmd_buffer, ColorStore &store);
-    // Makes textures use the memory of the surfaces between begin and end, which a transfer writes to
-    void mark_written(Address begin, Address end);
 
     // destroy all framebuffers associated with render_target
     // (meaning their color or depth-stencil surface is not backed by memory)

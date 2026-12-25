@@ -109,6 +109,7 @@ struct GxmStencilStateValues {
 
 // we hash the first part of this state as a key for the pipeline cache in vulkan
 struct GxmRecordState {
+    // The shaders translated for the programs and textures, see update_shader_hashes
     Sha256Hash vertex_program_hash;
     Sha256Hash fragment_program_hash;
 
@@ -235,7 +236,7 @@ struct VertexProgram : ShaderProgram {
     shader::usse::AttributeInformationMap attribute_infos;
 };
 
-// A program of the shader cache manifest, shared by both backends. The hashes are those of the gxp programs.
+// A program of the shader cache manifest, shared by both backends. The hashes are those of update_shader_hashes.
 struct ShadersHash {
     // OpenGL only: the variant of the program which writes the window depth (see shader::Hints::gl_depth_replacement)
     static constexpr uint32_t GL_DEPTH_REPLACEMENT = 1 << 0;
@@ -253,6 +254,9 @@ struct RenderTarget {
     bool has_macroblock_sync;
     // a scene of this render target without color surface read the fragment color back in a way that can affect depth or stencil
     bool color_observed_without_surface = false;
+    // In guest pixels, whatever the resolution multiplier is
+    uint16_t guest_width;
+    uint16_t guest_height;
     uint16_t macroblock_width;
     uint16_t macroblock_height;
     virtual ~RenderTarget() = default;

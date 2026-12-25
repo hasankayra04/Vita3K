@@ -48,8 +48,7 @@ enum SurfaceTextureRetrievePurpose {
 
 struct GLSurfaceCacheInfo {
     enum {
-        FLAG_DIRTY = 1 << 0,
-        FLAG_FREE = 1 << 1
+        FLAG_FREE = 1 << 0
     };
 
     std::uint32_t flags = FLAG_FREE;
@@ -102,7 +101,8 @@ inline constexpr GLenum UNCLAMPED_DEPTH_STENCIL_FORMAT = 0x8DAC; // GL_DEPTH32F_
 
 struct GLDepthStencilSurfaceCacheInfo : public GLSurfaceCacheInfo {
     SceGxmDepthStencilSurface surface;
-    GLenum internal_format = GL_DEPTH24_STENCIL8;
+    // Depth is a 32 bit float on the GPU, whatever its format in guest memory is
+    GLenum internal_format = GL_DEPTH32F_STENCIL8;
     GLObjectArray<1> gl_texture;
     std::int32_t width;
     std::int32_t height;
@@ -181,7 +181,7 @@ public:
 
     GLuint retrieve_color_surface_texture_handle(State &state, MemState &mem, std::uint16_t width, std::uint16_t height, const std::uint32_t pixel_stride,
         const SceGxmColorBaseFormat color_format, Ptr<void> address, SurfaceTextureRetrievePurpose purpose, std::uint32_t &swizzle,
-        std::uint16_t *stored_height = nullptr, std::uint16_t *stored_width = nullptr, bool srgb = false);
+        std::uint16_t *stored_height = nullptr, std::uint16_t *stored_width = nullptr, bool srgb = false, Address surface = 0);
     GLuint retrieve_ping_pong_color_surface_texture_handle(Ptr<void> address, float mipmap_res_multiplier);
     // created is set when the copy was (re)made and still has the default sampling parameters
     GLuint retrieve_srgb_copy(GLuint texture, bool *created = nullptr);
@@ -214,7 +214,8 @@ public:
 
     GLuint sourcing_color_surface_for_presentation(Ptr<const void> address, uint32_t width, uint32_t height, const std::uint32_t pitch, float *uvs, const float res_multiplier, SceFVector2 &texture_size, SceGxmColorFormat &color_format);
     std::vector<uint32_t> dump_frame(Ptr<const void> address, uint32_t width, uint32_t height, uint32_t pitch, float res_multiplier, bool support_get_texture_sub_image);
-    void transfer_fill(const State &state, const SceGxmTransferImage &dest, std::uint32_t fill_color);
+    // Fills the pixels of a surface too, whose address it returns, or 0 if there is none or it can't
+    Address transfer_fill(const State &state, const SceGxmTransferImage &dest, std::uint32_t fill_color);
     bool begin_depth_stencil_scene(const SceGxmDepthStencilSurface &surface);
 };
 } // namespace gl
