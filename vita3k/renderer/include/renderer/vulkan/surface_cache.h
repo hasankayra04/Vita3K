@@ -133,12 +133,8 @@ struct DepthSurfaceView {
 
 struct DepthStencilSurfaceCacheInfo : public SurfaceCacheInfo {
     SceGxmDepthStencilSurface surface;
-    // dimensions of the depth buffer in memory
-    int32_t memory_width;
-    int32_t memory_height;
     // stride in samples
     uint32_t stride_samples;
-    SceGxmMultisampleMode multisample_mode;
 
     // used when reading from this depth stencil in a shader with texture viewport enabled
     vk::ImageView depth_view = nullptr;
@@ -146,7 +142,9 @@ struct DepthStencilSurfaceCacheInfo : public SurfaceCacheInfo {
 
     // used when texture viewport is not enabled
     std::vector<DepthSurfaceView> read_surfaces;
-    bool has_stored_data = false;
+
+    // only used when upscaling is enabled, to scale the image before a store and after a load
+    std::unique_ptr<vkutil::Image> blit_image;
 };
 
 // result when looking in the surface cache for a texture
@@ -200,8 +198,14 @@ private:
 
     // The image of guest size that an upscaled surface is copied through, ready to be written to
     vkutil::Image &prepare_blit_image(vk::CommandBuffer cmd_buffer, ColorSurfaceCacheInfo &info);
+    void set_stencil_address(MemState &mem, DepthStencilSurfaceCacheInfo &info, Ptr<void> stencil_data);
+    std::unique_ptr<ReadbackBuffer> take_readback_buffer(size_t size);
+    // The image with the depth or stencil samples of the surface, null if there is none
+    DepthStencilSurfaceCacheInfo *find_samples(const SurfaceDesc &surface) const;
+    // The image of guest size that upscaled samples are copied through, ready to be written to
+    vkutil::Image &prepare_samples_blit_image(vk::CommandBuffer cmd_buffer, DepthStencilSurfaceCacheInfo &info);
     // Copies the surface from guest memory to its image, before the draws of the scene. False if it can't.
-    bool load_color_surface(MemState &mem, ColorSurfaceCacheInfo &info, const ColorSurfaceDesc &surface);
+    bool load_color_surface(MemState &mem, ColorSurfaceCacheInfo &info, const SurfaceDesc &surface);
     void init_color_surface_image(vkutil::Image &image, bool storage, uint32_t mip_levels);
 
     void destroy_casted_textures(ColorSurfaceCacheInfo &info);
@@ -239,16 +243,22 @@ public:
     SurfaceRetrieveResult retrieve_color_surface_for_framebuffer(MemState &mem, SceGxmColorSurface *color);
     std::optional<TextureLookupResult> retrieve_color_surface_as_texture(Address surface, const SceGxmTexture &texture, const SceGxmColorBaseFormat base_format, TextureViewport *texture_viewport, bool base_level_only);
 
-    SurfaceRetrieveResult retrieve_depth_stencil_for_framebuffer(SceGxmDepthStencilSurface *depth_stencil, const uint32_t width, const uint32_t height);
+    SurfaceRetrieveResult retrieve_depth_stencil_for_framebuffer(MemState &mem, SceGxmDepthStencilSurface *depth_stencil, const uint32_t width, const uint32_t height);
     std::optional<TextureLookupResult> retrieve_depth_stencil_as_texture(const SceGxmTexture &texture, TextureViewport *texture_viewport);
 
     Framebuffer &retrieve_framebuffer_handle(MemState &mem, SceGxmColorSurface *color, SceGxmDepthStencilSurface *depth_stencil,
         vk::RenderPass standard_render_pass, vk::RenderPass interlock_render_pass, vk::ImageView &color_view, vk::ImageView &ds_view);
 
     // The store of the last pixels drawn to the surface, nothing if it isn't cached or its format can't be stored
-    std::optional<ColorStore> prepare_color_store(const ColorSurfaceDesc &surface);
+    std::optional<SurfaceStore> prepare_color_store(const SurfaceDesc &surface);
     // Records the copy of the image for the store, after the draws
-    void start_color_store(vk::CommandBuffer cmd_buffer, ColorStore &store);
+    void start_color_store(vk::CommandBuffer cmd_buffer, SurfaceStore &store);
+    // The same for the depth or stencil samples of the last scene that drew to them
+    std::optional<SurfaceStore> prepare_samples_store(const SurfaceDesc &surface);
+    void start_samples_store(vk::CommandBuffer cmd_buffer, SurfaceStore &store);
+    // Copies depth and stencil samples from guest memory to the image of surface, before the draws of the scene. The ones
+    // that loaded doesn't have become the background values.
+    void load_samples(MemState &mem, const DepthStencilDesc &loaded, const SceGxmDepthStencilSurface &surface);
 
     // destroy all framebuffers associated with render_target
     // (meaning their color or depth-stencil surface is not backed by memory)
@@ -265,7 +275,5 @@ public:
     void set_render_target(VKRenderTarget *new_target) {
         target = new_target;
     }
-
-    bool begin_depth_stencil_scene(const SceGxmDepthStencilSurface &surface);
 };
 } // namespace renderer::vulkan

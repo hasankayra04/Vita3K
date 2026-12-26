@@ -143,7 +143,7 @@ void sync_viewport_flat(const GLState &state, GLContext &context) {
     const GLsizei display_h = context.record.color_surface.height;
 
     const GLint vx = 0;
-    const GLint vy = static_cast<GLint>((context.current_framebuffer_height - display_h) * state.res_multiplier);
+    const GLint vy = 0;
     const GLsizei vw = static_cast<GLsizei>(display_w * state.res_multiplier);
     const GLsizei vh = static_cast<GLsizei>(display_h * state.res_multiplier);
 
@@ -190,15 +190,8 @@ void sync_viewport_real(const GLState &state, GLContext &context, const float xO
 }
 
 void sync_clipping(const GLState &state, GLContext &context) {
-    const GLsizei display_h = context.current_framebuffer_height;
     const GLsizei scissor_x = context.record.region_clip_min.x;
-    GLsizei scissor_y = 0;
-
-    if (context.record.viewport_flip[1] == -1.0f)
-        scissor_y = context.record.region_clip_min.y;
-    else
-        scissor_y = display_h - context.record.region_clip_max.y - 1;
-
+    const GLsizei scissor_y = context.record.region_clip_min.y;
     const GLsizei scissor_w = context.record.region_clip_max.x - context.record.region_clip_min.x + 1;
     const GLsizei scissor_h = context.record.region_clip_max.y - context.record.region_clip_min.y + 1;
 
@@ -379,20 +372,32 @@ void sync_stencil_data(const GxmRecordState &state, const MemState &mem) {
     }
 }
 
-void sync_depth_stencil_data(const GLState &renderer, const GxmRecordState &state) {
-    glEnable(GL_DEPTH_TEST);
-    glEnable(GL_STENCIL_TEST);
+void clear_depth_stencil(const GLState &renderer, GLContext &context) {
+    const GxmRecordState &state = context.record;
     glDepthMask(GL_TRUE);
     glStencilMask(0xFF);
-
-    if (state.depth_stencil_surface.force_load)
-        return;
+    // A smaller scene leaves the rest of the texture as it is. A multisampled one can be larger than the render target.
+    if (context.render_target->multisample_mode == SCE_GXM_MULTISAMPLE_NONE) {
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, 0, context.render_target->width, context.render_target->height);
+    } else {
+        glDisable(GL_SCISSOR_TEST);
+    }
 
     // clear both aspects with a single call, clearing them separately keeps the
     // driver from fast clearing the packed depth stencil buffer
     set_clear_depth(renderer, state);
     glClearStencil(state.depth_stencil_surface.stencil);
     glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+
+    // Back to the state of the next draw
+    GLStateCache &cache = context.state_cache;
+    cache.depth_mask_valid = cache.scissor_valid = cache.scissor_rect_valid = false;
+    cache.stencil_front.valid = cache.stencil_back.valid = false;
+    sync_depth_write_enable(context, state.front_depth_write_mode, true);
+    sync_stencil_func(context, state, false);
+    sync_stencil_func(context, state, true);
+    sync_clipping(renderer, context);
 }
 
 void sync_polygon_mode(GLContext &context, const SceGxmPolygonMode mode, const bool front) {
@@ -574,7 +579,7 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
 
                 texture_as_surface = state.surface_cache.retrieve_color_surface_texture_handle(
                     state, mem, width, height, stride_in_pixels, format_target_of_texture, Ptr<void>(data_addr),
-                    SurfaceTextureRetrievePurpose::SAMPLING, swizz_raw, nullptr, nullptr, texture.gamma_mode != 0, source.color);
+                    SurfaceTextureRetrievePurpose::SAMPLING, swizz_raw, texture.gamma_mode != 0, source.color);
 
                 swizzle_surface = color::translate_swizzle(static_cast<SceGxmColorFormat>(format_target_of_texture | swizz_raw));
                 only_nearest = color::is_write_surface_non_linearity_filtering(format_target_of_texture);

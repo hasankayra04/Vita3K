@@ -29,12 +29,12 @@
 
 namespace renderer::vulkan {
 
-void VKState::end_scene(renderer::Context &scene_context, MemState &mem, const ColorSurfaceDesc &surface, bool store, bool watch_reads) {
+void VKState::end_scene(renderer::Context &scene_context, MemState &mem, const SurfaceDesc &surface, bool store, bool watch_reads) {
     VKContext &context = static_cast<VKContext &>(scene_context);
     if (!context.is_recording)
         return;
 
-    std::optional<ColorStore> color_store;
+    std::optional<SurfaceStore> color_store;
     if (store)
         color_store = surface_cache.prepare_color_store(surface);
     context.stop_recording(true, color_store ? &*color_store : nullptr);
@@ -44,15 +44,29 @@ void VKState::end_scene(renderer::Context &scene_context, MemState &mem, const C
     }
 }
 
-void VKState::store_surface(const ColorSurfaceDesc &surface) {
-    std::optional<ColorStore> store = surface_cache.prepare_color_store(surface);
+bool VKState::can_store_samples(bool depth) const {
+    // Another format would round the depth before the store does, and D16 has no stencil
+    const bool has_samples = depth ? deep_stencil_use == vk::Format::eD32SfloatS8Uint : deep_stencil_use != vk::Format::eD16Unorm;
+    return has_samples && (res_multiplier == 1.0f || can_scale_depth);
+}
+
+void VKState::load_samples(MemState &mem, const DepthStencilDesc &loaded, const SceGxmDepthStencilSurface &surface) {
+    surface_cache.load_samples(mem, loaded, surface);
+}
+
+void VKState::store_surface(const SurfaceDesc &surface) {
+    std::optional<SurfaceStore> store = surface.samples ? surface_cache.prepare_samples_store(surface) : surface_cache.prepare_color_store(surface);
     if (!store)
         return;
+    store->watch_reads = disable_surface_sync;
 
     // the scenes that drew to it are submitted, so a command buffer of its own comes after them
     FrameObject &current = frame();
     const vk::CommandBuffer cmd_buffer = vkutil::create_single_time_command(device, current.render_pool);
-    surface_cache.start_color_store(cmd_buffer, *store);
+    if (surface.samples)
+        surface_cache.start_samples_store(cmd_buffer, *store);
+    else
+        surface_cache.start_color_store(cmd_buffer, *store);
     cmd_buffer.end();
 
     vk::Fence fence = device.createFence({});
@@ -145,8 +159,6 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
         // no memory backing the depth stencil
         force_load = false;
         force_store = false;
-    } else {
-        force_load = state.surface_cache.begin_depth_stencil_scene(*ds_surface_fin);
     }
     if (context.state.features.support_shader_interlock || features.use_mask_bit)
         // Preserve depth/stencil when a mask update splits the scene.
@@ -599,7 +611,7 @@ void VKContext::resolve_visibility_queries() {
     visibility_queries.clear();
 }
 
-void VKContext::stop_recording(bool submit, ColorStore *store) {
+void VKContext::stop_recording(bool submit, SurfaceStore *store) {
     if (!is_recording) {
         LOG_ERROR("Stopping recording while not recording");
         return;
@@ -608,8 +620,9 @@ void VKContext::stop_recording(bool submit, ColorStore *store) {
     // a mask update pass cannot clear the depth stencil
     if (is_first_scene_draw && initial_depth_stencil_clear && in_maskupdate_pass)
         stop_render_pass();
-    if (is_first_scene_draw && initial_depth_stencil_clear && !in_renderpass) {
-        // a scene without draws has no macroblock selected, clear the whole target
+    // Without draws the scene leaves the depth stencil as it was
+    if (scene_has_draws && is_first_scene_draw && initial_depth_stencil_clear && !in_renderpass) {
+        // no macroblock may be selected, clear the whole target then
         const bool previous_ignore_macroblock = ignore_macroblock;
         if (last_macroblock_x == static_cast<uint16_t>(~0))
             ignore_macroblock = true;

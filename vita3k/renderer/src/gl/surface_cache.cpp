@@ -84,7 +84,6 @@ void GLSurfaceCache::cleanup() {
         ds.flags = GLSurfaceCacheInfo::FLAG_FREE;
         ds.width = 0;
         ds.height = 0;
-        ds.multisample_mode = SCE_GXM_MULTISAMPLE_NONE;
         ds.sample_texture_width = 0;
         ds.sample_texture_height = 0;
     }
@@ -180,7 +179,7 @@ void GLSurfaceCache::do_typeless_copy(const GLuint dest_texture, const GLuint so
 
 GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(State &state, MemState &mem, std::uint16_t width, std::uint16_t height, const std::uint32_t pixel_stride,
     const SceGxmColorBaseFormat base_format, Ptr<void> address, SurfaceTextureRetrievePurpose purpose, std::uint32_t &swizzle,
-    std::uint16_t *stored_height, std::uint16_t *stored_width, bool srgb, Address surface) {
+    bool srgb, Address surface) {
     // Create the key to access the cache struct
     const std::uint64_t key = address.address();
 
@@ -220,14 +219,6 @@ GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(State &state, MemSt
     if (overlap) {
         GLColorSurfaceCacheInfo &info = *ite->second;
         auto used_iterator = std::ranges::find(last_use_color_surface_index, ite->first);
-
-        if (stored_height) {
-            *stored_height = info.original_height;
-        }
-
-        if (stored_width) {
-            *stored_width = info.original_width;
-        }
 
         if (purpose != SurfaceTextureRetrievePurpose::WRITING
             && (base_format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8 || info.format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8
@@ -778,14 +769,6 @@ GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(State &state, MemSt
 
     last_use_color_surface_index.push_back(key);
 
-    if (stored_height) {
-        *stored_height = height;
-    }
-
-    if (stored_width) {
-        *stored_width = width;
-    }
-
     return texture_handle_return;
 }
 
@@ -928,7 +911,7 @@ static void respecify_keeping_content(const GLuint texture, const GLenum interna
     glBindTexture(GL_TEXTURE_2D, last_texture);
 }
 
-GLuint GLSurfaceCache::find_color_surface(const ColorSurfaceDesc &surface) const {
+GLuint GLSurfaceCache::find_color_surface(const SurfaceDesc &surface) const {
     const auto ite = color_surface_textures.find(surface.address);
     if (ite == color_surface_textures.end())
         return 0;
@@ -937,6 +920,16 @@ GLuint GLSurfaceCache::find_color_surface(const ColorSurfaceDesc &surface) const
     if (info.format != gxm::get_base_format(surface.format) || info.original_width < surface.width || info.original_height < surface.height)
         return 0;
     return info.gl_texture[0];
+}
+
+const GLDepthStencilSurfaceCacheInfo *GLSurfaceCache::find_samples(const SurfaceDesc &surface) const {
+    for (const size_t index : last_use_depth_stencil_surface_index) {
+        const GLDepthStencilSurfaceCacheInfo &info = depth_stencil_textures[index];
+        const Ptr<void> data = surface.has_depth() ? info.surface.depth_data : info.surface.stencil_data;
+        if (data.address() == surface.address)
+            return &info;
+    }
+    return nullptr;
 }
 
 void GLSurfaceCache::set_color_surface_srgb(Ptr<void> address, bool srgb) {
@@ -1098,9 +1091,9 @@ GLuint GLSurfaceCache::retrieve_ping_pong_color_surface_texture_handle(Ptr<void>
 // The Vita keeps one depth sample per MSAA sample: twice as many rows, and twice as many columns with 4x MSAA,
 // so games sample the depth of a multisampled render target with these sizes. This renderer does not draw
 // multisampled render targets at a higher resolution, so stretch the depth to one texel per sample.
-GLuint GLSurfaceCache::retrieve_depth_samples(GLDepthStencilSurfaceCacheInfo &info, std::int32_t width, std::int32_t height) {
-    const std::int32_t scale_x = (info.multisample_mode == SCE_GXM_MULTISAMPLE_4X) ? 2 : 1;
-    const std::int32_t scale_y = (info.multisample_mode != SCE_GXM_MULTISAMPLE_NONE) ? 2 : 1;
+GLuint GLSurfaceCache::retrieve_depth_samples(GLDepthStencilSurfaceCacheInfo &info, SceGxmMultisampleMode multisample_mode, std::int32_t width, std::int32_t height) {
+    const std::int32_t scale_x = (multisample_mode == SCE_GXM_MULTISAMPLE_4X) ? 2 : 1;
+    const std::int32_t scale_y = (multisample_mode != SCE_GXM_MULTISAMPLE_NONE) ? 2 : 1;
 
     if (!info.sample_texture[0] || info.sample_texture_width != width || info.sample_texture_height != height) {
         info.sample_texture.cleanup();
@@ -1246,7 +1239,21 @@ static bool respecify_depth_stencil_texture(GLenum internal_format, GLsizei old_
 #endif
 }
 
-GLuint GLSurfaceCache::retrieve_depth_stencil_texture_handle(const State &state, const MemState &mem, const SceGxmDepthStencilSurface &surface, std::int32_t force_width, std::int32_t force_height, const bool is_reading) {
+void GLSurfaceCache::set_stencil_address(State &state, MemState &mem, GLDepthStencilSurfaceCacheInfo &info, Ptr<void> stencil_data) {
+    if (info.surface.stencil_data == stencil_data)
+        return;
+
+    // This texture may have the only copy of the stencil at the old address, and another one of that at the new address
+    release_samples(state, mem, info.surface.stencil_data.address(), SamplesKind::Stencil);
+    release_samples(state, mem, stencil_data.address(), SamplesKind::Stencil);
+    for (GLDepthStencilSurfaceCacheInfo &other : depth_stencil_textures) {
+        if (other.surface.stencil_data == stencil_data)
+            other.surface.stencil_data.reset();
+    }
+    info.surface.stencil_data = stencil_data;
+}
+
+GLuint GLSurfaceCache::retrieve_depth_stencil_texture_handle(State &state, MemState &mem, const SceGxmDepthStencilSurface &surface, std::int32_t force_width, std::int32_t force_height, const bool is_reading) {
     if (!target) {
         LOG_ERROR("Unable to retrieve Depth Stencil texture with no active render target!");
         return 0;
@@ -1286,10 +1293,20 @@ GLuint GLSurfaceCache::retrieve_depth_stencil_texture_handle(const State &state,
         }
 
         GLDepthStencilSurfaceCacheInfo &cached_info = depth_stencil_textures[found_index];
-        if (!is_reading)
-            cached_info.multisample_mode = target->multisample_mode;
-        else if (cached_info.multisample_mode != SCE_GXM_MULTISAMPLE_NONE || cached_info.width != force_width || cached_info.height != force_height)
-            return retrieve_depth_samples(cached_info, force_width, force_height);
+        if (!is_reading) {
+            if (!is_stencil_only) {
+                // The same depth can come with stencil at another address
+                set_stencil_address(state, mem, cached_info, surface.stencil_data);
+            } else if (surface.force_load && !(state.surface_writes.can_load_stencil() && state.surface_writes.has_samples_in_memory(cached_info.surface.depth_data.address(), SamplesKind::Depth))) {
+                store_skipped_samples(state, mem, cached_info.surface.depth_data.address());
+            } else { // The scene can replace the depth of the texture too
+                release_samples(state, mem, cached_info.surface.depth_data.address(), SamplesKind::Depth);
+            }
+        } else {
+            const SceGxmMultisampleMode multisample_mode = state.surface_writes.get_multisample_mode(surface.depth_data.address(), SamplesKind::Depth);
+            if (multisample_mode != SCE_GXM_MULTISAMPLE_NONE || cached_info.width != force_width || cached_info.height != force_height)
+                return retrieve_depth_samples(cached_info, multisample_mode, force_width, force_height);
+        }
 
         // A stencil-only binding can keep either packed format. Reallocating it
         // would discard stencil loaded from an earlier depth/stencil binding.
@@ -1303,6 +1320,9 @@ GLuint GLSurfaceCache::retrieve_depth_stencil_texture_handle(const State &state,
                 if (!respecify_depth_stencil_texture(new_format, cached_info.width, cached_info.height, width, height))
                     return 0;
             } else {
+                release_samples(state, mem, cached_info.surface.depth_data.address(), SamplesKind::Depth);
+                release_samples(state, mem, cached_info.surface.stencil_data.address(), SamplesKind::Stencil);
+                glBindTexture(GL_TEXTURE_2D, cached_info.gl_texture[0]);
                 glTexImage2D(GL_TEXTURE_2D, 0, new_format, width, height, 0, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, nullptr);
             }
             if (format_changed) {
@@ -1327,6 +1347,9 @@ GLuint GLSurfaceCache::retrieve_depth_stencil_texture_handle(const State &state,
         // We have to purge a cache along with framebuffer
         // So choose the one that is last used
         const std::size_t index = last_use_depth_stencil_surface_index.front();
+        // Its texture may be the only copy of its last scene
+        release_samples(state, mem, depth_stencil_textures[index].surface.depth_data.address(), SamplesKind::Depth);
+        release_samples(state, mem, depth_stencil_textures[index].surface.stencil_data.address(), SamplesKind::Stencil);
         GLuint ds_texture_handle = depth_stencil_textures[index].gl_texture[0];
 
         for (auto it = framebuffer_array.cbegin(); it != framebuffer_array.cend();) {
@@ -1367,10 +1390,10 @@ GLuint GLSurfaceCache::retrieve_depth_stencil_texture_handle(const State &state,
     last_use_depth_stencil_surface_index.push_back(found_index);
     depth_stencil_textures[found_index].flags = 0;
     depth_stencil_textures[found_index].surface = surface;
+    depth_stencil_textures[found_index].surface.stencil_data.reset();
+    set_stencil_address(state, mem, depth_stencil_textures[found_index], surface.stencil_data);
     depth_stencil_textures[found_index].width = force_width;
     depth_stencil_textures[found_index].height = force_height;
-    depth_stencil_textures[found_index].multisample_mode = target->multisample_mode;
-    depth_stencil_textures[found_index].has_stored_data = false;
 
     glBindTexture(GL_TEXTURE_2D, depth_stencil_textures[found_index].gl_texture[0]);
     // A reused cache slot can retain a sample texture with the previous format.
@@ -1385,7 +1408,7 @@ GLuint GLSurfaceCache::retrieve_depth_stencil_texture_handle(const State &state,
 }
 
 GLuint GLSurfaceCache::retrieve_framebuffer_handle(State &state, MemState &mem, SceGxmColorSurface *color, SceGxmDepthStencilSurface *depth_stencil,
-    GLuint *color_texture_handle, GLuint *ds_texture_handle, std::uint16_t *stored_height) {
+    GLuint *color_texture_handle, GLuint *ds_texture_handle) {
     if (!target) {
         LOG_ERROR("Unable to retrieve framebuffer with no active render target!");
         return 0;
@@ -1403,8 +1426,8 @@ GLuint GLSurfaceCache::retrieve_framebuffer_handle(State &state, MemState &mem, 
         std::uint32_t swizzle_set = color->colorFormat & SCE_GXM_COLOR_SWIZZLE_MASK;
         color_handle = retrieve_color_surface_texture_handle(state, mem, color->width,
             color->height, color->strideInPixels, gxm::get_base_format(color->colorFormat), color->data,
-            SurfaceTextureRetrievePurpose::WRITING, swizzle_set, stored_height, nullptr, color->gamma != 0);
-        ColorSurfaceDesc image = describe_color_surface(*color);
+            SurfaceTextureRetrievePurpose::WRITING, swizzle_set, color->gamma != 0);
+        SurfaceDesc image = describe_color_surface(*color);
         if (const auto ite = color_surface_textures.find(color->data.address()); ite != color_surface_textures.end()) {
             GLColorSurfaceCacheInfo &info = *ite->second;
             const bool linear = color->surfaceType == SCE_GXM_COLOR_SURFACE_LINEAR;
@@ -1479,11 +1502,8 @@ GLuint GLSurfaceCache::retrieve_framebuffer_handle(State &state, MemState &mem, 
 
     // the content a surface kept when it grew must not be cleared
     const bool clear_color = color ? (uncleared_color_textures.erase(color_handle) > 0) : !sibling_exists;
-    // nor the depth an earlier scene stored, when only the color storage was remade
-    const bool stored_depth = std::ranges::any_of(depth_stencil_textures, [&](const GLDepthStencilSurfaceCacheInfo &entry) {
-        return !(entry.flags & GLSurfaceCacheInfo::FLAG_FREE) && (entry.gl_texture[0] == ds_handle) && entry.has_stored_data;
-    });
-    const bool clear_depth = !sibling_exists && !stored_depth;
+    // sync_depth_stencil_data() clears the depth of a surface, unless the scene loads it
+    const bool clear_depth = !sibling_exists && !depth_stencil;
     if (clear_color || clear_depth) {
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
         glClearDepthf(1.0f);
@@ -1750,20 +1770,6 @@ Address GLSurfaceCache::transfer_fill(const State &state, const SceGxmTransferIm
     info.is_ping_pong_dirty = true;
     info.is_mipmap_dirty = true;
     return static_cast<Address>(ite->first);
-}
-
-bool GLSurfaceCache::begin_depth_stencil_scene(const SceGxmDepthStencilSurface &surface) {
-    const bool is_stencil_only = surface.depth_data.address() == 0;
-    for (auto &entry : depth_stencil_textures) {
-        if (entry.flags & GLSurfaceCacheInfo::FLAG_FREE)
-            continue;
-        if ((!is_stencil_only && entry.surface.depth_data == surface.depth_data)
-            || (is_stencil_only && entry.surface.stencil_data == surface.stencil_data)) {
-            return resolve_depth_stencil_load(entry.has_stored_data, surface);
-        }
-    }
-    // a new surface has nothing to load, it is cleared like on Vulkan
-    return false;
 }
 
 } // namespace renderer::gl
