@@ -53,8 +53,13 @@ void track_surface(MemState &mem, const std::shared_ptr<SurfaceTracking> &tracki
 struct TextureSource {
     // The color surface whose image has them, 0 for none
     Address color = 0;
-    // Whether they can be in a depth stencil surface
-    bool depth_stencil = true;
+    // The depth surface whose image has them, 0 for none
+    Address depth = 0;
+    // The same for stencil. Only without surface sync, since guest memory has it otherwise.
+    Address stencil = 0;
+    // The sample of that depth or stencil at the start of the texture
+    uint32_t column = 0;
+    uint32_t row = 0;
 };
 
 // The parts of a surface that scenes drew to, each with its last scene
@@ -135,9 +140,9 @@ public:
     // The image of the surface at address is gone
     void remove_image(Address address);
     // Which image has the pixels that a texture reads. With surface sync it must have the last ones drawn of all of them.
-    // Without it guest memory doesn't have the pixels of the scenes, so it is the closest surface that starts at or below
-    // the texture.
-    TextureSource find_source(const State &state, const SurfaceDesc &texture) const;
+    // Without it guest memory doesn't have the pixels of the scenes, so it is the closest color surface that starts at or
+    // below the texture, and the last drawn depth or stencil of those that do.
+    TextureSource find_source(const State &state, const SceGxmTexture &gxm_texture) const;
     // The last scene, which drew to surface, is stored
     void mark_stored(const SurfaceDesc &surface);
     // What tracks the CPU writes to the surface at address, null if nothing does
@@ -191,6 +196,8 @@ private:
     uint32_t scene = 0;
 
     struct Samples {
+        // Of the last scene that drew to them
+        SurfaceDesc surface{};
         // By scenes that stored them to guest memory or not
         DrawnParts used;
         DrawnParts stored;
@@ -208,8 +215,8 @@ private:
         bool overwritten = false;
         // Guest memory has or gets the ones of the last scene that stored them
         bool in_memory = true;
-        // If not, whether the image still has them
-        bool image_stored = false;
+        // By the scenes that stored them, for the ones that the image still has
+        DrawnParts image_stored;
 
         bool is_written() const {
             return overwritten || (tracking && tracking->written);
@@ -239,8 +246,8 @@ private:
 class CpuReadWatch {
 public:
     // Whether the scene that just ended must store the surface. Watches its memory if not.
-    // With surface sync, every scene stores a surface the CPU has accessed. The first read waits until the last scene
-    // is stored. Without it, no read waits and the next few scenes after one are stored.
+    // With surface sync, every scene stores a surface the CPU has accessed. Only the first access waits, until the last
+    // scene is in guest memory. Without it, no access waits and the next few scenes after a read are stored.
     bool should_store(State &state, MemState &mem, const SurfaceDesc &surface);
     // Watches for the next read of a surface that was stored
     void watch(State &state, MemState &mem, const SurfaceDesc &surface);
@@ -274,12 +281,14 @@ private:
         std::atomic<Address> end;
         // The pages are still protected
         std::atomic<bool> armed{ false };
+        // A read, or a write that waits for the surface to be stored
         std::atomic<bool> read{ false };
+        // A write that doesn't wait, so a store would undo it
         std::atomic<bool> written{ false };
         // A thread waits for the surface to be stored, its request may still be to come
         std::atomic<bool> waited_for{ false };
-        // The access was next to the surface, in one of its pages. A read there waits too, since the reads of the surface
-        // after it don't fault.
+        // The access was next to the surface, in one of its pages. It waits too, since the ones to the surface after
+        // it don't fault.
         std::atomic<bool> outside{ false };
     };
     struct Surface {

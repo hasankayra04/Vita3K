@@ -94,7 +94,7 @@ void set_visibility_index(State &state, Context *ctx, bool enable, uint32_t inde
 
 // The scene loads depth and stencil from load_surface if there is one, and draws to depth_stencil_surface
 void set_context(State &state, Context *ctx, RenderTarget *target, SceGxmColorSurface *color_surface, SceGxmDepthStencilSurface *depth_stencil_surface,
-    SceGxmDepthStencilSurface *load_surface);
+    SceGxmDepthStencilSurface *load_surface, SceGxmValidRegion valid_region);
 void set_vertex_stream(State &state, Context *ctx, const std::size_t index, const std::size_t data_len, const Ptr<const void> stream);
 void draw(State &state, Context *ctx, SceGxmPrimitiveType prim_type, SceGxmIndexFormat index_type, Ptr<const void> index_data, const std::uint32_t index_count, const std::uint32_t instance_count, const std::int32_t base_vertex = 0);
 void transfer_copy(State &state, uint32_t colorKeyValue, uint32_t colorKeyMask, SceGxmTransferColorKeyMode colorKeyMode, const SceGxmTransferImage *images, SceGxmTransferType srcType, SceGxmTransferType destType);
@@ -109,22 +109,22 @@ bool is_renderer_thread();
 // Whether the calling thread can wait for the render thread to store a surface
 bool can_wait_for_renderer(const State &state);
 
-// While one exists on a thread, a CPU read of the memory of a color surface doesn't wait for the surface to
-// be synced, it only has it synced after the next scene. For a thread that reads guest memory while it holds
-// a lock the renderer thread needs, like the one of a notification wait, which would wait for the renderer.
-struct NoCpuReadSync {
-    NoCpuReadSync();
-    ~NoCpuReadSync();
-    NoCpuReadSync(const NoCpuReadSync &) = delete;
-    NoCpuReadSync &operator=(const NoCpuReadSync &) = delete;
+// While one exists on a thread, a CPU access to the memory of a surface doesn't wait for the surface to be
+// synced, it only has it synced after the next scene. For a thread that uses guest memory while it holds a
+// lock the renderer thread needs, like the one of a notification wait, which would wait for the renderer.
+struct NoCpuSync {
+    NoCpuSync();
+    ~NoCpuSync();
+    NoCpuSync(const NoCpuSync &) = delete;
+    NoCpuSync &operator=(const NoCpuSync &) = delete;
 };
 
 /**
- * Gets the color surface that starts at address up to date in guest memory, so a CPU read that is about
- * to happen sees what the GPU drew. Returns when it is done. Does nothing if there is no such surface
- * or surface sync is not available, and when called from a renderer thread.
+ * Copies what the last scene drew to the surface at address from the host image to guest memory, if that was
+ * left out before. Returns when it is done, so the CPU can read it or write over it. Does nothing if there is
+ * no such surface or surface sync is not available, and when called from a renderer thread.
  */
-void sync_surface_for_cpu_read(State &state, Address address);
+void sync_surface_for_cpu(State &state, Address address);
 
 bool create_context(State &state, std::unique_ptr<Context> &context);
 void destroy_context(State &state, std::unique_ptr<Context> &context);
