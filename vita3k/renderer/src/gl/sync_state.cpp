@@ -487,6 +487,7 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
     glActiveTexture(static_cast<GLenum>(static_cast<std::size_t>(GL_TEXTURE0) + index));
     state.surface_cache.set_gamma_sampling(index, 0);
 
+    renderer::texture::remove_unused_filters(texture);
     // linear strided textures use the mag filter as the min filter too
     const bool point_sampled = (texture.mag_filter == SCE_GXM_TEXTURE_FILTER_POINT)
         && ((texture.texture_type() == SCE_GXM_TEXTURE_LINEAR_STRIDED) || (texture.min_filter == SCE_GXM_TEXTURE_FILTER_POINT));
@@ -648,25 +649,20 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
             swizzle_format = static_cast<SceGxmTextureFormat>(SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8 | (format & SCE_GXM_TEXTURE_SWIZZLE_MASK));
         else if (base_format == SCE_GXM_TEXTURE_BASE_FORMAT_U5U6U5)
             swizzle_format = static_cast<SceGxmTextureFormat>(SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8 | (format & SCE_GXM_TEXTURE_SWIZZLE_MASK));
-        // The image has the depth in red, for both component orders of the texture
-        static constexpr GLint depth_swizzle[4] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
-        const GLint *swizzle = base_format == SCE_GXM_TEXTURE_BASE_FORMAT_X8U24 ? depth_swizzle : texture::translate_swizzle(swizzle_format);
+        const GLint *swizzle = texture::translate_swizzle(swizzle_format);
 
         if (swizzle) {
             GLint desired_swizzle[4] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
             if (swizzle_surface) {
-                if (std::memcmp(swizzle_surface, swizzle, 16) != 0) {
-                    for (int i = 0; i < 4; i++) {
-                        if ((swizzle[i] < GL_RED) || (swizzle[i] > GL_ALPHA)) {
-                            desired_swizzle[i] = swizzle[i];
-                        } else {
-                            desired_swizzle[i] = GL_RED + i;
-                            for (int j = 0; j < 4; j++) {
-                                if (swizzle[i] == swizzle_surface[j]) {
-                                    desired_swizzle[i] = GL_RED + j;
-                                    break;
-                                }
-                            }
+                for (int i = 0; i < 4; i++) {
+                    if ((swizzle[i] < GL_RED) || (swizzle[i] > GL_ALPHA)) {
+                        desired_swizzle[i] = swizzle[i];
+                        continue;
+                    }
+                    for (int j = 0; j < 4; j++) {
+                        if (swizzle[i] == swizzle_surface[j]) {
+                            desired_swizzle[i] = GL_RED + j;
+                            break;
                         }
                     }
                 }

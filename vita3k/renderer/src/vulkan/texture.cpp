@@ -87,6 +87,7 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
 
     TextureViewport texture_viewport{};
 
+    renderer::texture::remove_unused_filters(texture);
     // linear strided textures use the mag filter as the min filter too
     const bool point_sampled = (texture.mag_filter == SCE_GXM_TEXTURE_FILTER_POINT)
         && ((texture.texture_type() == SCE_GXM_TEXTURE_LINEAR_STRIDED) || (texture.min_filter == SCE_GXM_TEXTURE_FILTER_POINT));
@@ -100,7 +101,7 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
     if (!lookup_result.has_value() && (source.depth || source.stencil)) {
         // Try to retrieve depth/stencil cache
         is_depth_surface = source.depth != 0;
-        lookup_result = context.state.surface_cache.retrieve_depth_stencil_as_texture(source, gxm::get_width(texture), gxm::get_height(texture), &texture_viewport);
+        lookup_result = context.state.surface_cache.retrieve_depth_stencil_as_texture(source, texture, &texture_viewport);
     }
 
     if (!is_vertex) {
@@ -277,15 +278,7 @@ bool VKTextureCache::init(const bool hashless_texture_cache, const fs::path &tex
 
     // check for linear filtering on depth support
     const vk::FormatProperties depth_linear = state.physical_device.getFormatProperties(state.deep_stencil_use);
-    const vk::FormatProperties x8d24_support = state.physical_device.getFormatProperties(vk::Format::eX8D24UnormPack32);
     support_depth_linear_filtering = static_cast<bool>(depth_linear.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImageFilterLinear);
-    support_x8d24 = static_cast<bool>(x8d24_support.optimalTilingFeatures & vk::FormatFeatureFlagBits::eDepthStencilAttachment);
-
-    // other format
-    const vk::FormatProperties e5rgb9_support = state.physical_device.getFormatProperties(vk::Format::eE5B9G9R9UfloatPack32);
-    const vk::FormatProperties a2rgb10_support = state.physical_device.getFormatProperties(vk::Format::eA2R10G10B10UnormPack32);
-    support_e5rgb9 = static_cast<bool>(e5rgb9_support.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage);
-    support_a2rgb10 = static_cast<bool>(a2rgb10_support.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage);
 
     // TODO: PVRTC is mapped to RGBA8, so keep software decoding until native PVRTC formats are mapped.
     support_pvrt = false;

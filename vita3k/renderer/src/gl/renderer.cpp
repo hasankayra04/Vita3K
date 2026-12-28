@@ -583,8 +583,16 @@ struct ReadbackFormat {
     HostPixels pixels;
 };
 
-static std::optional<ReadbackFormat> get_readback_format(SceGxmColorBaseFormat format) {
-    switch (format) {
+static std::optional<ReadbackFormat> get_readback_format(SceGxmColorFormat format) {
+    const SceGxmColorBaseFormat base_format = gxm::get_base_format(format);
+    if (const SceGxmColorBaseFormat image_format = get_image_format(format); image_format != base_format) {
+        std::optional<ReadbackFormat> readback = get_readback_format(static_cast<SceGxmColorFormat>(image_format));
+        if (readback)
+            readback->pixels = can_store_color_surface(format, HostPixels::Rgba8) ? HostPixels::Rgba8 : HostPixels::Rg16;
+        return readback;
+    }
+
+    switch (base_format) {
     case SCE_GXM_COLOR_BASE_FORMAT_U8:
         return ReadbackFormat{ GL_RED, GL_UNSIGNED_BYTE, HostPixels::Guest };
     case SCE_GXM_COLOR_BASE_FORMAT_U8U8:
@@ -600,7 +608,7 @@ static std::optional<ReadbackFormat> get_readback_format(SceGxmColorBaseFormat f
     case SCE_GXM_COLOR_BASE_FORMAT_U8U3U3U2:
         return ReadbackFormat{ GL_RGBA, GL_UNSIGNED_BYTE, HostPixels::Rgba8 };
     case SCE_GXM_COLOR_BASE_FORMAT_U2U10U10U10:
-        return ReadbackFormat{ GL_BGRA, GL_UNSIGNED_INT_2_10_10_10_REV, HostPixels::Guest };
+        return ReadbackFormat{ GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, HostPixels::Guest };
     case SCE_GXM_COLOR_BASE_FORMAT_F11F11F10:
         return ReadbackFormat{ GL_RGB, GL_UNSIGNED_INT_10F_11F_11F_REV, HostPixels::Guest };
     case SCE_GXM_COLOR_BASE_FORMAT_F16:
@@ -673,7 +681,7 @@ std::optional<SurfaceStore> GLState::start_color_store(GLuint texture, const Sur
         return std::nullopt;
 
     const SceGxmColorBaseFormat base_format = gxm::get_base_format(surface.format);
-    const std::optional<ReadbackFormat> readback_format = get_readback_format(base_format);
+    const std::optional<ReadbackFormat> readback_format = get_readback_format(surface.format);
     if (!readback_format) {
         LOG_ERROR_ONCE("Color format not implemented: {}, report this to developer", fmt::underlying(surface.format));
         return std::nullopt;
@@ -705,7 +713,7 @@ std::optional<SurfaceStore> GLState::start_color_store(GLuint texture, const Sur
 
     if (res_multiplier != 1.0f) {
         // scale on the GPU so that only the guest-sized image is read back
-        const GLenum internal_format = read_raw ? color::get_raw_store_internal_type(base_format) : color::translate_internal_format(base_format);
+        const GLenum internal_format = read_raw ? color::get_raw_store_internal_type(base_format) : color::translate_internal_format(get_image_format(surface.format));
         const GLuint scaled = get_downscale_target(surface.width, surface.height, internal_format).framebuffer;
         GLint previous_draw_framebuffer = 0;
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw_framebuffer);
@@ -863,7 +871,7 @@ bool GLState::load_color_surface(MemState &mem, GLuint texture, const SurfaceDes
     R_PROFILE(__func__);
 
     const SceGxmColorBaseFormat base_format = gxm::get_base_format(surface.format);
-    const std::optional<ReadbackFormat> readback_format = get_readback_format(base_format);
+    const std::optional<ReadbackFormat> readback_format = get_readback_format(surface.format);
     if (!can_store_surfaces || !readback_format)
         return false;
 
@@ -905,7 +913,7 @@ bool GLState::load_color_surface(MemState &mem, GLuint texture, const SurfaceDes
         glBindTexture(GL_TEXTURE_2D, texture);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, format, type, nullptr);
     } else {
-        const GLenum internal_format = load_raw ? color::get_raw_store_internal_type(base_format) : color::translate_internal_format(base_format);
+        const GLenum internal_format = load_raw ? color::get_raw_store_internal_type(base_format) : color::translate_internal_format(get_image_format(surface.format));
         const DownscaleTarget &guest_sized = get_downscale_target(surface.width, surface.height, internal_format);
         glBindTexture(GL_TEXTURE_2D, guest_sized.texture);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, format, type, nullptr);
