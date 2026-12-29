@@ -25,7 +25,6 @@
 
 #include <gxm/functions.h>
 #include <gxm/types.h>
-#include <util/align.h>
 #include <util/float_to_half.h>
 #include <util/log.h>
 #include <util/vector_utils.h>
@@ -148,12 +147,13 @@ void sync_viewport_flat(const GLState &state, GLContext &context) {
     const GLsizei vh = static_cast<GLsizei>(display_h * state.res_multiplier);
 
     auto &cache = context.state_cache;
-    if (!cache.viewport_valid || cache.viewport[0] != vx || cache.viewport[1] != vy || cache.viewport[2] != vw || cache.viewport[3] != vh) {
+    if (!cache.viewport_valid || cache.viewport_is_float || cache.viewport[0] != vx || cache.viewport[1] != vy || cache.viewport[2] != vw || cache.viewport[3] != vh) {
         glViewport(vx, vy, vw, vh);
         cache.viewport[0] = vx;
         cache.viewport[1] = vy;
         cache.viewport[2] = vw;
         cache.viewport[3] = vh;
+        cache.viewport_is_float = false;
         cache.viewport_valid = true;
     }
     if (!cache.depth_range_valid) {
@@ -169,20 +169,37 @@ void sync_viewport_real(const GLState &state, GLContext &context, const float xO
     const GLfloat x = xOffset - std::abs(xScale);
     const GLfloat y = yOffset - std::abs(yScale);
 
+    auto &cache = context.state_cache;
+#ifndef __ANDROID__
+    // a PS Vita puts the viewport between pixels too, which the integer viewport cannot
+    const GLfloat fx = x * state.res_multiplier, fy = y * state.res_multiplier;
+    const GLfloat fw = w * state.res_multiplier, fh = h * state.res_multiplier;
+    if (!cache.viewport_valid || !cache.viewport_is_float || cache.viewport_float[0] != fx || cache.viewport_float[1] != fy
+        || cache.viewport_float[2] != fw || cache.viewport_float[3] != fh) {
+        glViewportIndexedf(0, fx, fy, fw, fh);
+        cache.viewport_float[0] = fx;
+        cache.viewport_float[1] = fy;
+        cache.viewport_float[2] = fw;
+        cache.viewport_float[3] = fh;
+        cache.viewport_is_float = true;
+        cache.viewport_valid = true;
+    }
+#else
     const GLint vx = static_cast<GLint>(x * state.res_multiplier);
     const GLint vy = static_cast<GLint>(y * state.res_multiplier);
     const GLsizei vw = static_cast<GLsizei>(w * state.res_multiplier);
     const GLsizei vh = static_cast<GLsizei>(h * state.res_multiplier);
 
-    auto &cache = context.state_cache;
-    if (!cache.viewport_valid || cache.viewport[0] != vx || cache.viewport[1] != vy || cache.viewport[2] != vw || cache.viewport[3] != vh) {
+    if (!cache.viewport_valid || cache.viewport_is_float || cache.viewport[0] != vx || cache.viewport[1] != vy || cache.viewport[2] != vw || cache.viewport[3] != vh) {
         glViewport(vx, vy, vw, vh);
         cache.viewport[0] = vx;
         cache.viewport[1] = vy;
         cache.viewport[2] = vw;
         cache.viewport[3] = vh;
+        cache.viewport_is_float = false;
         cache.viewport_valid = true;
     }
+#endif
     if (!cache.depth_range_valid) {
         glDepthRangef(0.0f, 1.0f);
         cache.depth_range_valid = true;
@@ -551,29 +568,11 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
             const std::uint16_t height = static_cast<std::uint16_t>(texture_height);
 
             if ((source.color || !GLState::can_store_surfaces) && renderer::texture::convert_base_texture_format_to_base_color_format(base_format, format_target_of_texture)) {
-                std::uint32_t stride_in_pixels = width;
-
-                switch (texture.texture_type()) {
-                case SCE_GXM_TEXTURE_LINEAR_STRIDED:
-                    stride_in_pixels = gxm::get_stride_in_bytes(texture) / ((gxm::bits_per_pixel(base_format) + 7) >> 3);
-                    break;
-                case SCE_GXM_TEXTURE_LINEAR:
-                    // when the texture is linear, the stride should be aligned to 8 pixels
-                    stride_in_pixels = align(stride_in_pixels, 8);
-                    break;
-                case SCE_GXM_TEXTURE_TILED:
-                    // tiles are 32x32
-                    stride_in_pixels = align(stride_in_pixels, 32);
-                    break;
-                default:
-                    break;
-                }
-
+                SurfaceDesc desc = describe_texture(texture);
+                desc.width = width;
+                desc.height = height;
                 std::uint32_t swizz_raw = 0;
-
-                texture_as_surface = state.surface_cache.retrieve_color_surface_texture_handle(
-                    state, mem, width, height, stride_in_pixels, format_target_of_texture, Ptr<void>(data_addr),
-                    SurfaceTextureRetrievePurpose::SAMPLING, swizz_raw, texture.gamma_mode != 0, source.color);
+                texture_as_surface = state.surface_cache.retrieve_color_surface_as_texture(state, desc, format_target_of_texture, texture.gamma_mode != 0, source.color, swizz_raw);
 
                 swizzle_surface = color::translate_swizzle(static_cast<SceGxmColorFormat>(format_target_of_texture | swizz_raw));
                 only_nearest = color::is_write_surface_non_linearity_filtering(format_target_of_texture);

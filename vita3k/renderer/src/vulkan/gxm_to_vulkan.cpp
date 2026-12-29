@@ -497,8 +497,6 @@ vk::Format translate_format(SceGxmColorBaseFormat format) {
         return vk::Format::eR5G6B5UnormPack16;
     case SCE_GXM_COLOR_BASE_FORMAT_F11F11F10:
         return vk::Format::eB10G11R11UfloatPack32;
-    case SCE_GXM_COLOR_BASE_FORMAT_SE5M9M9M9:
-        return vk::Format::eE5B9G9R9UfloatPack32;
     case SCE_GXM_COLOR_BASE_FORMAT_U8U8U8:
         // 24 bit packed RGB is not supported (on many GPUs), use rgba8 instead
         return vk::Format::eR8G8B8A8Unorm;
@@ -515,7 +513,8 @@ vk::Format translate_format(SceGxmColorBaseFormat format) {
     case SCE_GXM_COLOR_BASE_FORMAT_U2U10U10U10:
         return vk::Format::eA2B10G10R10UnormPack32;
     case SCE_GXM_COLOR_BASE_FORMAT_U2F10F10F10:
-        // This format is not supported on modern GPUs, give something bigger
+    case SCE_GXM_COLOR_BASE_FORMAT_SE5M9M9M9:
+        // Modern GPUs don't have the first one and can't draw to the second one, give something bigger
         return vk::Format::eR16G16B16A16Sfloat;
 
     default:
@@ -526,9 +525,20 @@ vk::Format translate_format(SceGxmColorBaseFormat format) {
 
 vk::Format translate_surface_format(SceGxmColorFormat format, bool support_native_rgba4, bool use_shader_interlock) {
     const SceGxmColorBaseFormat base_format = get_image_format(format);
-    // Interlock uses a typed rgba8 storage image; SPIR-V has no rgba4 image format.
-    if (base_format == SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4 && (!support_native_rgba4 || use_shader_interlock))
-        return vk::Format::eR8G8B8A8Unorm;
+    switch (base_format) {
+    case SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4:
+        if (!support_native_rgba4)
+            return vk::Format::eR8G8B8A8Unorm;
+        [[fallthrough]];
+    case SCE_GXM_COLOR_BASE_FORMAT_U5U6U5:
+    case SCE_GXM_COLOR_BASE_FORMAT_U1U5U5U5:
+        // Interlock uses a typed storage image, and SPIR-V has no image format for these
+        if (use_shader_interlock)
+            return vk::Format::eR8G8B8A8Unorm;
+        break;
+    default:
+        break;
+    }
 
     return translate_format(base_format);
 }
