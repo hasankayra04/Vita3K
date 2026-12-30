@@ -17,7 +17,6 @@
 
 #include <memory>
 
-#include <gxm/functions.h>
 #include <gxm/types.h>
 #include <renderer/color_store.h>
 #include <renderer/commands.h>
@@ -139,6 +138,10 @@ COMMAND(handle_set_context) {
 
     if (color_surface && !color_surface->disabled) {
         render_context->record.color_surface = *color_surface;
+        const SurfaceDesc surface = describe_color_surface(*color_surface);
+        // A new image is loaded from memory, so the last scenes there have to be stored first
+        if (renderer.surface_writes.loads_new_image(surface))
+            store_skipped_surfaces(renderer, mem, surface.address, surface.end());
         const SurfaceDesc drawn = describe_drawn_surface(*color_surface, *render_context);
         store_overwritten_surfaces(renderer, mem, drawn);
         renderer.surface_writes.next_scene(drawn);
@@ -275,7 +278,7 @@ COMMAND(handle_sync_surface_data) {
 
 #if DEBUG_FRAMEBUFFER
     // Before the notification, the game can use the memory for something else after it
-    if (store && config.color_surface_debug && gxm::bits_per_pixel(gxm::get_base_format(surface.format)) == 32) {
+    if (store && config.color_surface_debug && surface.bytes_per_pixel() == 4) {
         renderer.completions.push(HostWork{ [&mem, surface]() {
             const std::string filename = fmt::format("color_surface_0x{:X}.png", surface.address);
 

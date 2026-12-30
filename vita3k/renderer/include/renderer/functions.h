@@ -20,6 +20,7 @@
 #include <renderer/commands.h>
 #include <renderer/types.h>
 
+#include <array>
 #include <string>
 
 struct MemState;
@@ -66,6 +67,10 @@ void subject_done(SceGxmSyncObject *sync_object, const uint32_t timestamp);
 int wait_for_status(State &state, int *status, int signal, bool wake_on_equal);
 void reset_command_list(CommandList &command_list);
 void submit_command_list(State &state, renderer::Context *context, CommandList &command_list);
+// Counts a frame the game ended, its NewFrame command must follow
+void end_frame(State &state);
+// Waits until the vertices of all frames but the last one were read
+void wait_for_vertices(State &state);
 bool is_cmd_ready(MemState &mem, CommandList &command_list);
 void process_batch(State &state, MemState &mem, Config &config, CommandList &command_list);
 size_t process_batches(State &state, const FeatureState &features, MemState &mem, Config &config, int64_t max_wait_ms = 500);
@@ -196,6 +201,23 @@ struct VulkanDeviceInfo {
 
 VulkanDeviceInfo enumerate_vulkan_devices(const std::string &custom_driver_name = {});
 
+// A PS Vita draws what is up to half a viewport past each side of its viewport: its guard band reaches 1.5 w in clip
+// space, where a host clips at w. With a viewport, a draw is given one this many times as large around the same
+// center, and the vertex shader shrinks x and y by as much (see RenderVertUniformBlock::viewport_flip).
+constexpr float HOST_GUARD_BAND = 1.5f;
+
+// How many times larger the viewport of a draw is. A host may end its viewport at a whole pixel, which loses the last
+// row of a band that ends between two pixels: the viewport is larger by one more pixel, for the size of surface the band
+// was measured for (960x544). It never gets past the limits of the host, in pixels of a surface scale times the size of that of the
+// Vita. units_per_pixel is how many units of the viewport a pixel takes, 2 with MSAA and no downscale.
+float get_host_guard_band(const GxmRecordState &record, float units_per_pixel, float scale, float screen_width, float screen_height, const HostViewportLimits &limits);
+
+// The pixels of the guard band, for the scissor of a draw: the first column and row, then those after the last, in the
+// coordinates of the viewport given to the host. A Vita snaps the corners it makes at the band to a sixteenth of a
+// pixel and draws a pixel whose center is on the first edge, not one whose center is on the last. False without a
+// viewport, where there is no band.
+bool get_guard_band_pixels(const GxmRecordState &record, float units_per_pixel, float scale, std::array<int32_t, 4> &pixels);
+
 namespace texture {
 
 // Paletted textures.
@@ -277,8 +299,15 @@ bool has_low_alpha(SceGxmTextureFormat format);
 SceGxmTextureSwizzle4Mode with_high_alpha(SceGxmTextureSwizzle4Mode order);
 void convert_f11f11f10_to_f10f11f11(void *dest, const void *data, uint32_t width, uint32_t height);
 void convert_u10u10u10u2_to_u2u10u10u10(void *dest, const void *data, uint32_t width, uint32_t height);
-void convert_u5u5u5u1_to_u1u5u5u5(void *dest, const void *data, const uint32_t width, const uint32_t height);
-void convert_u1u5u5u5_to_u5u5u5u1(void *dest, const void *data, const uint32_t width, const uint32_t height);
+
+// A Vita widens the 5 and 6 bit fields of U5U6U5 and U1U5U5U5 textures to 8 bits by repeating their high
+// bits, where a GPU divides, which gives 230 instead of 231 for 28 of 31. So these are uploaded as U8U8U8U8,
+// with the swizzle of get_upload_format: the fields of a texel, from the least significant one, become the
+// bytes of the U8U8U8U8 texel. An alpha in the lowest bit moves to the last byte, the one sRGB does not decode.
+bool is_expanded_to_u8u8u8u8(const SceGxmTextureBaseFormat base_format);
+// the format a texture is uploaded and sampled as
+SceGxmTextureFormat get_upload_format(const SceGxmTextureFormat format);
+void convert_to_u8u8u8u8(void *dest, const void *data, const uint32_t width, const uint32_t height, const SceGxmTextureFormat format);
 
 uint16_t get_upload_mip(const uint16_t true_mip, const uint16_t width, const uint16_t height);
 // whether more than one mip level gets uploaded for this texture

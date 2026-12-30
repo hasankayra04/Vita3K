@@ -24,6 +24,7 @@
 #include <gxm/functions.h>
 #include <gxm/types.h>
 #include <renderer/functions.h>
+#include <shader/gxp_parser.h>
 #include <util/align.h>
 #include <vkutil/vkutil.h>
 
@@ -74,13 +75,7 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
         return;
     }
 
-    SceGxmTextureFormat &hint = is_vertex ? context.shader_hints.vertex_textures[index - SCE_GXM_MAX_TEXTURE_UNITS] : context.shader_hints.fragment_textures[index];
-    if (hint != format) {
-        // the shaders may differ
-        hint = format;
-        context.refresh_pipeline = true;
-    }
-
+    SceGxmTextureFormat new_hint = format;
     std::optional<TextureLookupResult> lookup_result = std::nullopt;
 
     SceGxmColorBaseFormat format_target_of_texture;
@@ -119,12 +114,21 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
     } else {
         renderer::texture::finish_writes_to_texture(context.state, mem, texture);
         context.state.texture_cache.cache_and_bind_texture(texture, mem);
+        if (context.state.texture_cache.is_other_format_bound())
+            new_hint = static_cast<SceGxmTextureFormat>(format | shader::REPLACED_TEXTURE);
         auto &image = context.state.texture_cache.current_texture->texture;
         lookup_result = TextureLookupResult{
             image.view,
             image.layout,
             image.format
         };
+    }
+
+    SceGxmTextureFormat &hint = is_vertex ? context.shader_hints.vertex_textures[index - SCE_GXM_MAX_TEXTURE_UNITS] : context.shader_hints.fragment_textures[index];
+    if (hint != new_hint) {
+        // the shaders may differ
+        hint = new_hint;
+        context.refresh_pipeline = true;
     }
 
     const vk::ImageLayout layout = vkutil::get_underlying_layout(lookup_result->layout);
@@ -363,7 +367,7 @@ static uint32_t get_image_memory_upper_bound(const SceGxmTexture &gxm_texture, c
 }
 
 void VKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
-    const SceGxmTextureFormat format = gxm::get_format(gxm_texture);
+    const SceGxmTextureFormat format = renderer::texture::get_upload_format(gxm::get_format(gxm_texture));
     const SceGxmTextureBaseFormat base_format = gxm::get_base_format(format);
 
     const vk::ComponentMapping swizzle = texture::translate_swizzle(format);
@@ -387,7 +391,8 @@ void VKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
 
     current_texture->mip_count = mip_count;
     current_texture->is_cube = is_cube;
-    uint32_t memory_needed = get_image_memory_upper_bound(gxm_texture, vk_format, base_format);
+    // the stride is in texels of the guest format
+    uint32_t memory_needed = get_image_memory_upper_bound(gxm_texture, vk_format, gxm::get_base_format(gxm::get_format(gxm_texture)));
     if (mip_count > 1)
         // using mips, the overall memory needed will be 4/3 of the base memory
         // round up to 3/2

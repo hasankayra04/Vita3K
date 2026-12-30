@@ -356,6 +356,13 @@ bool create(std::unique_ptr<State> &state, const Config &config) {
     GLint max_fragment_units = 0;
     glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &max_combined_units);
     glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &max_fragment_units);
+    GLint max_viewport_size[2] = {};
+    glGetIntegerv(GL_MAX_VIEWPORT_DIMS, max_viewport_size);
+    gl_state.viewport_limits.max_size = { static_cast<float>(max_viewport_size[0]), static_cast<float>(max_viewport_size[1]) };
+#ifndef __ANDROID__
+    // OpenGL ES has no such range, nor the larger viewport
+    glGetFloatv(GL_VIEWPORT_BOUNDS_RANGE, gl_state.viewport_limits.bounds.data());
+#endif
     gl_state.support_mask_sampler = max_combined_units > shader::MASK_TEXTURE_SLOT_SAMPLER && max_fragment_units > SCE_GXM_MAX_TEXTURE_UNITS;
     if (gl_state.features.use_mask_bit && gl_state.features.spirv_shader && !gl_state.support_mask_sampler) {
         LOG_WARN("SPIR-V shaders are not used: the context has no texture unit left for the mask");
@@ -679,7 +686,7 @@ std::optional<SurfaceStore> GLState::start_color_store(GLuint texture, const Sur
     if (!can_store_surfaces)
         return std::nullopt;
 
-    const SceGxmColorBaseFormat base_format = gxm::get_base_format(surface.format);
+    const SceGxmColorBaseFormat base_format = surface.base_format();
     const std::optional<ReadbackFormat> readback_format = get_readback_format(surface.format);
     if (!readback_format) {
         LOG_ERROR_ONCE("Color format not implemented: {}, report this to developer", fmt::underlying(surface.format));
@@ -869,7 +876,7 @@ void GLState::load_samples(MemState &mem, const DepthStencilDesc &loaded, const 
 bool GLState::load_color_surface(MemState &mem, GLuint texture, const SurfaceDesc &surface) {
     R_PROFILE(__func__);
 
-    const SceGxmColorBaseFormat base_format = gxm::get_base_format(surface.format);
+    const SceGxmColorBaseFormat base_format = surface.base_format();
     const std::optional<ReadbackFormat> readback_format = get_readback_format(surface.format);
     if (!can_store_surfaces || !readback_format)
         return false;

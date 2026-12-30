@@ -219,8 +219,14 @@ void SurfaceWrites::begin_draws(MemState &mem, SceGxmMultisampleMode multisample
     // The memory can have changed since the scene started
     if (scene_start == SamplesStart::Image)
         scene_start = find_samples(mem, scene_loaded, scene_samples, scene_samples_in_memory);
-    if (scene_color)
+    if (scene_color) {
         mark_samples_written(*scene_color);
+        // The images of other surfaces don't get what it draws to their memory
+        for (auto it = surfaces.lower_bound(scene_color->address - std::min(scene_color->address, largest)); it != surfaces.end() && it->first < scene_color->end(); ++it) {
+            if (it->first != scene_color->address && it->second.image.overlaps(*scene_color))
+                it->second.drawn_over = true;
+        }
+    }
     for (size_t i = 0; i < scene_samples.size(); i++) {
         const std::optional<SurfaceDesc> &surface = scene_samples[i];
         if (!surface)
@@ -277,6 +283,14 @@ void SurfaceWrites::remove_image(Address address) {
         it->second.has_image = false;
 }
 
+bool SurfaceWrites::loads_new_image(const SurfaceDesc &surface) const {
+    const auto it = surfaces.find(surface.address);
+    if (it == surfaces.end() || !it->second.has_image)
+        return true;
+    const SurfaceDesc &image = it->second.image;
+    return image.base_format() == surface.base_format() && !image.has_pixels_of(surface);
+}
+
 // The samples that a texture of this format can read from an image, no value for none
 static std::optional<SamplesKind> get_samples_kind(SceGxmTextureBaseFormat format) {
     switch (format) {
@@ -296,7 +310,7 @@ static std::optional<SamplesKind> get_samples_kind(SceGxmTextureBaseFormat forma
 // Reads the texture from the image of this depth or stencil, if its texels are at the places of the samples
 static void set_samples(TextureSource &source, const SurfaceDesc &surface, const SurfaceDesc &texture) {
     const auto start = surface.find_start(texture);
-    if (!start)
+    if (!start || texture.format != surface.format)
         return;
     (surface.has_depth() ? source.depth : source.stencil) = surface.address;
     std::tie(source.column, source.row) = *start;
@@ -312,7 +326,9 @@ TextureSource SurfaceWrites::find_source(const State &state, const SceGxmTexture
             if (texture.address - address >= largest)
                 break;
             if (surface.has_image) {
-                if (texture.address < surface.end && !surface.is_written())
+                // The image has to have all the rows, but for the ones that Persona 4 doesn't use of a texture that starts with it
+                const auto start = surface.image.find_start(texture);
+                if (start && !surface.is_written() && (address == texture.address || start->second + texture.height <= surface.image.height))
                     source.color = address;
                 break;
             }
@@ -435,8 +451,11 @@ bool SurfaceWrites::begin_scene(State &state, MemState &mem, const SurfaceDesc &
     // Without the pixels of the last scene in guest memory, a write can't be told from the older ones around it
     bool load = is_new && has_pixels(image.address, end);
     Surface &tracked = surfaces[image.address];
-    if (!is_new)
-        load = tracked.stored && (tracked.is_written() || !tracked.image.has_pixels_of(image));
+    if (!is_new) {
+        // Without surface sync memory doesn't get what the other scenes drew
+        const bool has_other_pixels = tracked.is_written() || (tracked.drawn_over && !state.disable_surface_sync);
+        load = tracked.stored && (has_other_pixels || !tracked.image.has_pixels_of(image));
+    }
     // A surface can be larger than the memory the game has for it, or in blocks that are apart on the host
     if (load)
         load = is_valid_addr_len(mem, image.address, size) && host_run_len(mem, image.address, size) == size;
@@ -445,6 +464,7 @@ bool SurfaceWrites::begin_scene(State &state, MemState &mem, const SurfaceDesc &
 
     tracked.stored = false;
     tracked.overwritten = false;
+    tracked.drawn_over = false;
     // An image that got more rows or columns doesn't have what is in memory there
     if (is_new || !tracked.image.has_pixels_of(image))
         tracked.loaded_scene = 0;
@@ -712,10 +732,7 @@ std::vector<SurfaceDesc> CpuReadWatch::take_overwritten(MemState &mem, const Sur
     for (auto &[address, watched] : surfaces) {
         if (address >= surface.end())
             break;
-        // The image of a color surface can't stay when its components change their order, so its pixels have to be in memory
-        const bool other_order = address == surface.address && !surface.samples && !watched.desc.samples && surface.format != watched.desc.format
-            && gxm::get_base_format(surface.format) == gxm::get_base_format(watched.desc.format);
-        if (surface.address < watched.desc.end() && (other_order || !surface.covers(watched.desc)) && take_locked(mem, watched))
+        if (surface.address < watched.desc.end() && !surface.covers(watched.desc) && take_locked(mem, watched))
             taken.push_back(watched.desc);
     }
     // Their stores end the protection of others

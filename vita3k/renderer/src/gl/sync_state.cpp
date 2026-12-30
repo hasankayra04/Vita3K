@@ -29,6 +29,7 @@
 #include <util/log.h>
 #include <util/vector_utils.h>
 
+#include <shader/gxp_parser.h>
 #include <shader/spirv_recompiler.h>
 
 #include <algorithm>
@@ -182,6 +183,7 @@ void sync_viewport_real(const GLState &state, GLContext &context, const float xO
         cache.viewport_float[2] = fw;
         cache.viewport_float[3] = fh;
         cache.viewport_is_float = true;
+        cache.viewport_growth = 1.0f;
         cache.viewport_valid = true;
     }
 #else
@@ -231,6 +233,30 @@ void sync_clipping(const GLState &state, GLContext &context) {
         sw = static_cast<GLsizei>(scissor_w * state.res_multiplier);
         sh = static_cast<GLsizei>(scissor_h * state.res_multiplier);
         break;
+    }
+
+    cache.region_enabled = enable;
+    cache.region[0] = sx;
+    cache.region[1] = sy;
+    cache.region[2] = sw;
+    cache.region[3] = sh;
+    sync_scissor(context, nullptr);
+}
+
+void sync_scissor(GLContext &context, const std::array<int32_t, 4> *band) {
+    auto &cache = context.state_cache;
+    const bool enable = cache.region_enabled || band;
+    GLint sx = cache.region[0], sy = cache.region[1];
+    GLsizei sw = cache.region[2], sh = cache.region[3];
+    if (band) {
+        const GLint left = cache.region_enabled ? std::max(sx, (*band)[0]) : (*band)[0];
+        const GLint bottom = cache.region_enabled ? std::max(sy, (*band)[1]) : (*band)[1];
+        const GLint right = cache.region_enabled ? std::min(sx + sw, (*band)[2]) : (*band)[2];
+        const GLint top = cache.region_enabled ? std::min(sy + sh, (*band)[3]) : (*band)[3];
+        sx = left;
+        sy = bottom;
+        sw = std::max(right - left, 0);
+        sh = std::max(top - bottom, 0);
     }
 
     if (!cache.scissor_valid || cache.scissor_enabled != enable) {
@@ -494,12 +520,8 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
         return;
     }
 
-    if (index >= SCE_GXM_MAX_TEXTURE_UNITS) {
-        // Vertex textures
-        context.shader_hints.vertex_textures[index - SCE_GXM_MAX_TEXTURE_UNITS] = format;
-    } else {
-        context.shader_hints.fragment_textures[index] = format;
-    }
+    SceGxmTextureFormat &hint = index >= SCE_GXM_MAX_TEXTURE_UNITS ? context.shader_hints.vertex_textures[index - SCE_GXM_MAX_TEXTURE_UNITS] : context.shader_hints.fragment_textures[index];
+    hint = format;
 
     glActiveTexture(static_cast<GLenum>(static_cast<std::size_t>(GL_TEXTURE0) + index));
     state.surface_cache.set_gamma_sampling(index, 0);
@@ -533,9 +555,8 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
     TextureSource source;
     if (can_be_surface)
         source = state.surface_writes.find_source(state, texture);
-    // Another surface can have newer pixels in the memory of the target. Guest memory never has the ones of a scene when
-    // surfaces can't be stored.
-    const bool target_is_newest = !GLState::can_store_surfaces || state.disable_surface_sync || source.color == data_addr;
+    // Another surface can have newer pixels in the memory of the target
+    const bool target_is_newest = state.disable_surface_sync || source.color == data_addr;
 
     if (can_be_surface && target.data.address() == data_addr && target_is_newest && !covers_part_of_target && !target_stored_rawly) {
         texture_as_surface = context.current_color_attachment;
@@ -567,12 +588,9 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
             const std::uint16_t width = static_cast<std::uint16_t>(texture_width);
             const std::uint16_t height = static_cast<std::uint16_t>(texture_height);
 
-            if ((source.color || !GLState::can_store_surfaces) && renderer::texture::convert_base_texture_format_to_base_color_format(base_format, format_target_of_texture)) {
-                SurfaceDesc desc = describe_texture(texture);
-                desc.width = width;
-                desc.height = height;
+            if (source.color && renderer::texture::convert_base_texture_format_to_base_color_format(base_format, format_target_of_texture)) {
                 std::uint32_t swizz_raw = 0;
-                texture_as_surface = state.surface_cache.retrieve_color_surface_as_texture(state, desc, format_target_of_texture, texture.gamma_mode != 0, source.color, swizz_raw);
+                texture_as_surface = state.surface_cache.retrieve_color_surface_as_texture(state, source.color, texture, format_target_of_texture, swizz_raw);
 
                 swizzle_surface = color::translate_swizzle(static_cast<SceGxmColorFormat>(format_target_of_texture | swizz_raw));
                 only_nearest = color::is_write_surface_non_linearity_filtering(format_target_of_texture);
@@ -684,6 +702,8 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
         renderer::texture::finish_writes_to_texture(state, mem, texture);
         if (config.texture_cache) {
             state.texture_cache.cache_and_bind_texture(texture, mem);
+            if (state.texture_cache.is_other_format_bound())
+                hint = static_cast<SceGxmTextureFormat>(format | shader::REPLACED_TEXTURE);
         } else {
             texture::bind_texture_without_cache(state.texture_cache, texture, mem);
         }
