@@ -40,12 +40,17 @@ struct SceGxmColorSurface {
     // opaque start
     struct {
         uint32_t disabled : 1;
-        uint32_t downscale : 1;
+        uint32_t downscale : 2; // SceGxmColorSurfaceScaleMode
         uint32_t gamma : 2;
-        uint32_t : 28;
+        uint32_t clip_x_min : 12;
+        uint32_t clip_y_min : 12;
+        uint32_t : 3;
     };
-    uint32_t width;
-    uint32_t height;
+    uint16_t width;
+    uint16_t height;
+    // The last pixels of the clip
+    uint16_t clip_x_max;
+    uint16_t clip_y_max;
     uint32_t strideInPixels;
     Ptr<void> data;
     SceGxmColorFormat colorFormat;
@@ -168,6 +173,14 @@ struct GxmStencilState {
     uint8_t ref = 0; // TODO What's the default value?
 };
 
+// Counts the visible samples of the draws in a counter of the visibility buffer
+struct GxmVisibilityTest {
+    bool enabled = false;
+    // Whether the samples are added to the counter, or only set it to 1
+    bool increment = true;
+    uint32_t index = 0;
+};
+
 struct SceGxmSyncObject {
     // timestamp_current is the timestamp for what has already been processed by the renderer
     std::atomic<uint32_t> timestamp_current;
@@ -188,9 +201,8 @@ struct GxmContextState {
     // Constant after initialisation.
     SceGxmContextType type;
 
-    // Surfaces.
-    SceGxmColorSurface color_surface;
-    SceGxmDepthStencilSurface depth_stencil_surface;
+    // The one that the scene stores to
+    SceGxmDepthStencilSurface depth_stencil_surface{};
 
     // Clipping.
     SceGxmRegionClipMode region_clip_mode = SCE_GXM_REGION_CLIP_NONE;
@@ -254,14 +266,9 @@ struct GxmContextState {
     Ptr<SceGxmPrecomputedVertexState> precomputed_vertex_state;
     Ptr<SceGxmPrecomputedFragmentState> precomputed_fragment_state;
 
-    // Visibility buffer
-    Ptr<uint32_t> visibility_buffer;
-    uint32_t visibility_stride = 0;
-    bool visibility_enable = false;
-    uint32_t visibility_index = 0;
-    bool visibility_is_increment = false;
-    bool back_visibility_enable = false;
-    bool back_visibility_used = false;
+    // Visibility tests
+    GxmVisibilityTest front_visibility_test;
+    GxmVisibilityTest back_visibility_test;
 
     bool active = false;
 };
@@ -272,6 +279,9 @@ struct SceGxmFragmentProgram {
     // only necessary with async compilation
     std::atomic<uint32_t> compile_threads_on = 0;
     bool is_maskupdate;
+    SceGxmPassType pass_type;
+    // false if it changes neither the color nor the depth of the pixels that it draws, then it doesn't run
+    bool is_enabled;
     std::unique_ptr<renderer::FragmentProgram> renderer_data;
 };
 
@@ -337,27 +347,25 @@ struct SceGxmPrecomputedDraw {
     Ptr<const void> index_data;
     uint32_t vertex_count;
     uint32_t instance_count;
-    int32_t base_vertex;
 };
 
-struct SceGxmPrecomputedFragmentState {
+// What the precomputed states of vertex and fragment programs have in common
+struct PrecomputedState {
+    Ptr<TextureData> textures;
+    uint16_t texture_count;
+
+    uint16_t buffer_count;
+    Ptr<UniformBuffer> uniform_buffers;
+    // The one that was set, even if the program has no default uniforms
+    UniformBuffer default_uniform_buffer;
+};
+
+struct SceGxmPrecomputedFragmentState : PrecomputedState {
     Ptr<const SceGxmFragmentProgram> program;
-
-    Ptr<TextureData> textures;
-    uint16_t texture_count;
-
-    uint16_t buffer_count;
-    Ptr<UniformBuffer> uniform_buffers;
 };
 
-struct SceGxmPrecomputedVertexState {
+struct SceGxmPrecomputedVertexState : PrecomputedState {
     Ptr<const SceGxmVertexProgram> program;
-
-    Ptr<TextureData> textures;
-    uint16_t texture_count;
-
-    uint16_t buffer_count;
-    Ptr<UniformBuffer> uniform_buffers;
 };
 
 static_assert(SCE_GXM_PRECOMPUTED_DRAW_WORD_COUNT * sizeof(uint32_t) >= sizeof(SceGxmPrecomputedDraw), "Precomputed Draw Size Too Big");

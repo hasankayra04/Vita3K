@@ -71,6 +71,8 @@ void submit_command_list(State &state, renderer::Context *context, CommandList &
 void end_frame(State &state);
 // Waits until the vertices of all frames but the last one were read
 void wait_for_vertices(State &state);
+// Waits up to 100 ms for the signal count to change from the given one, and returns it
+uint32_t wait_for_signal(State &state, uint32_t count);
 bool is_cmd_ready(MemState &mem, CommandList &command_list);
 void process_batch(State &state, MemState &mem, Config &config, CommandList &command_list);
 size_t process_batches(State &state, const FeatureState &features, MemState &mem, Config &config, int64_t max_wait_ms = 500);
@@ -95,7 +97,9 @@ void set_two_sided_enable(State &state, Context *ctx, SceGxmTwoSidedMode mode);
 void set_side_fragment_program_enable(State &state, Context *ctx, const bool is_front, SceGxmFragmentProgramMode mode);
 void set_uniform_buffer(State &state, Context *ctx, const bool is_vertex_uniform, const int block_num, const std::uint32_t buffer_size, const Ptr<const void> buffer);
 void set_visibility_buffer(State &state, Context *ctx, Ptr<uint32_t> visibility_address, uint32_t visibility_stride);
-void set_visibility_index(State &state, Context *ctx, bool enable, uint32_t index, bool is_increment);
+void set_visibility_test(State &state, Context *ctx, bool is_front, const GxmVisibilityTest &test);
+// How the visible samples of a draw are counted, nothing if they aren't
+std::optional<VisibilityQuery> get_visibility_query(const GxmRecordState &record, const MemState &mem);
 
 // The scene loads depth and stencil from load_surface if there is one, and draws to depth_stencil_surface
 void set_context(State &state, Context *ctx, RenderTarget *target, SceGxmColorSurface *color_surface, SceGxmDepthStencilSurface *depth_stencil_surface,
@@ -272,7 +276,6 @@ uint32_t get_compressed_size(SceGxmTextureBaseFormat base_format, uint32_t width
 uint64_t hash_texture_nostride(const SceGxmTexture &texture, const MemState &mem);
 // Sampling a texture with components of more than 16 bits always takes the closest texel
 void remove_unused_filters(SceGxmTexture &texture);
-bool convert_base_texture_format_to_base_color_format(SceGxmTextureBaseFormat format, SceGxmColorBaseFormat &color_format);
 
 } // namespace texture
 
